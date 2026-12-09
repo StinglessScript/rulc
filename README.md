@@ -2,9 +2,10 @@
 
 Build tools for writing native macOS apps in [Rul](https://rul-lang.org/):
 
-- **`rulc.py`**: a small Python DSL that compiles structured code (variables, `if`/`while`,
-  functions, regions, FFI, C callbacks) to Rul's `.rls` SSA assembly, which is impractical to
-  write by hand.
+- **`rulc`**: compiler for **`.rul`**, a small structured language (functions, `let`,
+  `if`/`while`, regions, data tables, `extern` C functions, C callbacks, `import`) that compiles
+  to Rul's `.rls` SSA assembly, which is impractical to write by hand. Written in Python
+  (`lang.py` front end on top of the `rulc.py` code generator).
 - **`patches/rul-macos.patch`**: adds a macOS backend to the Rul compiler (Mach-O writer,
   `aarch64-macos` target, `rul bundle` for `.app` bundles with icon/agent/ad-hoc signing, and
   C callbacks via `ffi … lib="rulcb"`). It applies on top of the upstream commit in `RUL_COMMIT`.
@@ -17,32 +18,42 @@ Apple Silicon Mac, Rust (`rustup`), Python 3.
 
 ```bash
 ./setup.sh                      # -> rul/target/release/rul
-python3 examples/hello.py build/hello.rls
+./rulc examples/hello.rul -o build/hello.rls
 (cd build && ../rul/target/release/rul build hello.rls && ./build/hello)   # 0123456789
 ```
 
-## DSL in one screen
+## .rul in one screen
 
-```python
-from rulc import Program
+```rust
+// hello.rul
+cap STDIO|FFI|DIVERGE;
+import "util.rul";                          // share code between programs
 
-p = Program(caps="STDIO|FFI|DIVERGE")
-st  = p.region("state", elem="i64", size=16)            # typed memory region
-put = p.ffi("libc", "putchar", ["i64"], "i64")          # C function import
+const N = 10;
+region OUT: u8[64] output;                  // typed memory; `output` is written to stdout
+data DIGITS: u8 = "0123456789";             // constant table
+extern "libc" fn getenv(ptr_nul) -> i64;    // C function import
 
-with p.func("main", [], ret="i64") as f:
-    i = f.var("i", 0)
-    with f.while_(i < 10):
-        with f.if_(i % 2 == 0):
-            f.store(st, 0, st[0] + i)
-        f.set(i, i + 1)
-    f.ret(st[0])
+fn digit(i) -> i64 { return DIGITS[i]; }
 
-open("main.rls", "w").write(p.render("main"))
+fn main() -> i64 {
+    let i = 0;
+    while i < N {
+        grow(OUT, 1);
+        OUT[i] = i % 2 == 0 ? digit(i) : '-';
+        i += 1;
+    }
+    if getenv("DEBUG") != 0 { OUT[0] = '!'; }   // string literals -> C strings
+    return 0;
+}
 ```
 
-`p.callback("fn")` turns a Rul function into a C function pointer (macOS), e.g. for
-`CGEventTapCreate`.
+All values are `i64`. Operators follow Rust precedence; `&&`/`||` short-circuit, `c ? a : b`.
+`callback(fn)` turns a Rul function into a C function pointer (e.g. for `CGEventTapCreate`),
+`ptr(R, off, len)` passes a region to C, `lease(R)`/`end_lease(R)` guard it, and
+`rulc -D NAME=value` overrides a `const` at build time. See the docstring in `lang.py`.
+
+The Python API (`rulc.py`) is still available for generating code programmatically.
 
 ## Bundling an app
 
@@ -53,5 +64,5 @@ rul bundle app.rls --name "My App" --id com.example.myapp --version 1.0 \
 
 ## License
 
-`rulc.py`, scripts and examples: MIT. `patches/rul-macos.patch` modifies Rul and is offered
+`rulc`, `lang.py`, `rulc.py`, scripts and examples: MIT. `patches/rul-macos.patch` modifies Rul and is offered
 under Rul's own terms (MIT / Apache-2.0).

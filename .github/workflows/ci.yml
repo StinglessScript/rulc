@@ -17,6 +17,6 @@ jobs:
       - run: ./setup.sh
       - name: hello example
         run: |
-          python3 examples/hello.py build/hello.rls
+          ./rulc examples/hello.rul -o build/hello.rls
           cd build && ../rul/target/release/rul build hello.rls
           test "$(./build/hello)" = "0123456789"

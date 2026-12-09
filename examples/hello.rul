@@ -1,0 +1,16 @@
+// Smallest .rul program: writes "0123456789" and a newline to stdout.
+cap STDIO|DIVERGE;
+
+region OUT: u8[64] output;      // an output region is written to stdout at exit
+
+fn main() -> i64 {
+    let i = 0;
+    while i < 10 {
+        grow(OUT, 1);
+        OUT[i] = '0' + i;
+        i += 1;
+    }
+    grow(OUT, 1);
+    OUT[10] = '\n';
+    return 0;
+}
