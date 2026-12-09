@@ -1,0 +1,22 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            rul/target
+            ~/.cargo/registry
+          key: rul-${{ runner.os }}-${{ hashFiles('RUL_COMMIT', 'patches/rul-macos.patch') }}
+      - run: ./setup.sh
+      - name: hello example
+        run: |
+          python3 examples/hello.py build/hello.rls
+          cd build && ../rul/target/release/rul build hello.rls
+          test "$(./build/hello)" = "0123456789"

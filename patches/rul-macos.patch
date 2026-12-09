@@ -1,0 +1,3873 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 581ff1e..ad7f4a8 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -4,6 +4,16 @@ All notable changes to the **Rul** (`.rl`) binary representation, verifier, 3-Ti
+ 
+ ## [Unreleased — 1.1.0]
+ 
++### Added (`v1-2-macos-macho` — Apple Silicon `Mach-O` Target, Linux->XNU Syscall Shim, `rul bundle` & Cocoa Apps)
++- **C-ABI callbacks on macOS**: `ffi <id> lib="rulcb" sym="func<N>" params=none ret=i64` yields a function pointer to a generated AAPCS64 thunk for `Func N` (callee-saved state preserved, `x28` restored from an unbound GOT slot). Enables CGEventTap / CFRunLoop / libdispatch callbacks. Example `examples/macos/callback/dispatch_callback.rls`.
++- **`rul bundle --agent`**: writes `LSUIElement` for menu-bar-only apps.
++- **ELF-only APIs keep ELF on macOS hosts**: `AotTarget::host_elf()`; shared libraries, the FFI bridge worker and `rul_embed_compile_elf64_to_buffer` default to the host-arch Linux target.
++- **`AotTarget::AArch64Macos` (`--target aarch64-macos`, host default on Apple Silicon macOS) ([`src/aot.rs`](src/aot.rs), [`src/aot_aarch64.rs`](src/aot_aarch64.rs))**: reuses the AArch64 code generator for both structured and columnar programs; every `svc #0` becomes a call into a shared shim that renumbers to XNU `svc #0x80`, converts carry-flag errors to `-errno`, translates `openat`/`mmap` flags and `AT_FDCWD`, emulates `mremap`, rewrites `struct stat64` to the Linux layout (incl. `AT_EMPTY_PATH`), maps `F_DUPFD_CLOEXEC`, and lowers `clock_gettime` to libSystem. An `LC_MAIN` entry adapter rebuilds the Linux `_start` stack image. Sockets, `epoll`, `eventfd`, channels, tasks and `--shared` are rejected with explicit `aarch64-macos` errors.
++- **Zero-dependency `Mach-O 64` writer ([`src/macho.rs`](src/macho.rs))**: `MH_EXECUTE|MH_PIE` identity layout (`__PAGEZERO`/`__TEXT`/`__DATA` GOT/`__LINKEDIT`), `dyld` + `libSystem.B.dylib`, classic bind opcodes for `RLFF` imports with bare-name -> install-name mapping (`libc.so.6` -> libSystem, `AppKit` / `X.framework` -> system frameworks), `LC_BUILD_VERSION`, and an embedded ad-hoc linker-signed SHA-256 `CodeDirectory` (own FIPS 180-4 implementation) plus `resign_macho_identifier`.
++- **`rul bundle [file] --name --id --version -o` ([`src/bin/rul.rs`](src/bin/rul.rs))**: emits `Name.app/Contents/{MacOS,Info.plist,PkgInfo}` and re-signs with the bundle id.
++- **`RLFF` relaxation ([`src/bytecode.rs`](src/bytecode.rs), [`src/transpiler.rs`](src/transpiler.rs))**: the same `(lib, sym)` may be imported more than once when the C signatures differ (one import per `objc_msgSend` signature); exact duplicates remain invalid.
++- **Cocoa example & docs**: [`examples/macos/counter`](examples/macos/counter) (window, label, buttons, text field, menu, owned event loop with `NSMutableArray`/`addObject:` click capture) and [`docs/macos.md`](docs/macos.md); tests in [`src/v12_macos_tests.rs`](src/v12_macos_tests.rs) (container structure everywhere; native execution of `RUL50` programs and the Objective-C runtime on Apple Silicon).
++
+ ### Added (`v1-1-worker-ffi-pthread-2` — Section 5c `RLFF` v2 `worker_safe` Worker FFI, `pthread`-Backed `TaskSpawn`/`TaskJoin` & Multi-Threaded `Tier 0` FFI Bridge)
+ - **Section 5c (`RLFF` v2) Wire Codec, Canonical `.rl` `minor = 1` Gate & `.rls` Syntax ([`src/bytecode.rs`](src/bytecode.rs), [`src/transpiler.rs`](src/transpiler.rs))**:
+   - Extended `FfiImport` with `import_flags: u16` (`FFI_IMPORT_WORKER_SAFE = 0x0001`), keeping `FFI_META_VERSION = 1` unchanged and adding `FFI_META_VERSION_V2 = 2` with canonical minimal-version encoding (`RLFF` v1 when all `import_flags == 0`, `RLFF` v2 iff any import sets `FFI_IMPORT_WORKER_SAFE`; all-zero `RLFF` v2 payloads and unknown flag bits fail closed with `InvalidFfiMetadata`).
+diff --git a/README.md b/README.md
+index fdedb03..e6d41a4 100644
+--- a/README.md
++++ b/README.md
+@@ -79,6 +79,22 @@ NODE   OPCODE          LIVE  KIND             LEN          MIN          MAX
+ 
+ ---
+ 
++## Native macOS Apps (Apple Silicon)
++
++`rul build` on an Apple Silicon Mac emits a **signed arm64 Mach-O** (`--target aarch64-macos`), and
++`rul bundle` wraps it in a double-clickable `.app`. GUI programs call AppKit straight through
++`CAP_FFI` → `objc_msgSend` — no Xcode, compiler or linker involved.
++
++```bash
++rul bundle examples/macos/counter/counter.rls --name "Rul Counter" --id org.rul-lang.counter
++open "build/Rul Counter.app"
++```
++
++See [`docs/macos.md`](docs/macos.md) for how a callback-free Cocoa app is structured, the FFI
++calling-convention rules, and what is (not yet) supported on macOS.
++
++---
++
+ ## How Rul Achieves Safety, Runtime Speed, and Microsecond Compilation Together
+ 
+ Traditional languages force a trade-off between memory safety, runtime speed, and compile time because the compiler has to infer what the human programmer meant. Rul avoids that trade-off through four simple mechanisms:
+@@ -214,7 +230,8 @@ rul new my-ai-pipeline
+ cd my-ai-pipeline
+ rul check          # Run single-pass O(N) static verifier + StaticCostSummary (--json supported)
+ rul link a.rls b.rls -o app.rl  # Verify and deterministically link modular .rl/.rls units
+-rul build          # Assemble .rls -> build/main.rl and emit standalone ELF64 binary
++rul build          # Assemble .rls -> build/main.rl and emit a standalone native binary (ELF64 / Mach-O)
++rul bundle --name "My App"  # macOS: compile for aarch64-macos and wrap it in build/My App.app
+ rul run            # Execute Tier 2 / Tier 0 + ELF64 AOT (--tier0 / --diff-ro / -- <args...>)
+ rul trace          # Print per-node min/max/sum/NaN inspection table
+ rul autotune       # Sweep ScheduleHint policies and pick fastest schedule
+diff --git a/docs/macos.md b/docs/macos.md
+new file mode 100644
+index 0000000..19eea36
+--- /dev/null
++++ b/docs/macos.md
+@@ -0,0 +1,133 @@
++# Building native macOS apps with Rul (`aarch64-macos`)
++
++Rul can compile `.rls` / `.rl` programs into **signed Apple Silicon Mach-O executables** and wrap
++them in double-clickable **`.app` bundles**. GUI apps talk to AppKit directly through `CAP_FFI`
++calls into the Objective-C runtime — no Xcode, no Objective-C/Swift compiler, no linker.
++
++```bash
++cargo install --path . --bins --force           # or: cargo build --release
++rul build --target aarch64-macos app.rls -o build/app   # signed Mach-O executable
++rul bundle app.rls --name "My App" --id com.example.myapp   # -> build/My App.app
++open "build/My App.app"
++```
++
++On an Apple Silicon Mac `aarch64-macos` is the host target, so `rul build` and `rul run` use it by
++default. Linux targets stay available with `--target aarch64` / `--target x86_64`.
++
++## Try the example
++
++[`examples/macos/counter/counter.rls`](../examples/macos/counter/counter.rls) is a complete Cocoa
++app: a window with a large label, `−` / `+` / `Reset` buttons, a text field and a `Greet` button,
++plus an app menu with *Quit* (⌘Q).
++
++```bash
++rul bundle examples/macos/counter/counter.rls --name "Rul Counter" --id org.rul-lang.counter
++open "build/Rul Counter.app"
++```
++
++The `.rls` file is generated by [`gen_counter.py`](../examples/macos/counter/gen_counter.py); edit
++the generator and re-run `python3 examples/macos/counter/gen_counter.py examples/macos/counter/counter.rls`.
++Rul is a machine-first assembly format, so generating it from a script (or an agent) is the intended
++workflow.
++
++## How a Rul Cocoa app works
++
++| Need | How the example does it |
++|---|---|
++| Load AppKit | `ffi <n> lib="AppKit" sym="NSApplicationLoad" params=none ret=i64` (any import from a framework links it) |
++| Classes / selectors | `objc_getClass` / `sel_registerName` with `ptr_nul` C strings from a leased string-table region |
++| Message sends | one `ffi` id **per C signature** of `objc_msgSend`, e.g. `params=i64,i64` (`[obj sel]`), `params=i64,i64,i64` (`[obj sel:a]`), `params=i64,i64,f64,f64,f64,f64` (`setFrame:` with an `NSRect`) |
++| Strings | `[[NSString alloc] initWithUTF8String:]` from a `ptr_nul` buffer; read back with `UTF8String` + `strlen` + `memcpy` into a region |
++| Event loop | the program owns it: `nextEventMatchingMask:untilDate:inMode:dequeue:` → `sendEvent:` → `updateWindows`, under `cap DIVERGE` |
++| Button actions without callbacks | each `NSButton`'s **target is an `NSMutableArray`** and its **action is `addObject:`**; a click appends the button to the array, and the loop polls `count` / `objectAtIndex:` / `removeAllObjects` |
++| Quit | menu item with action `terminate:`; closing the window is detected with `isVisible` and ends the loop with `SysExit` |
++| Memory | `objc_autoreleasePoolPush` / `objc_autoreleasePoolPop` around every loop iteration |
++
++Calling-convention notes (AAPCS64 / Apple arm64):
++
++* Integer/pointer and `f64` arguments use separate register files, so `params=i64,i64,f64,f64,f64,f64`
++  passes `self`, `_cmd` in `x0`,`x1` and an `NSRect` in `d0`–`d3` exactly like C.
++* At most **6 parameters** per `ffi` import (`CallArg proof=1` carries parameters 3–5). Methods with
++  more arguments usually have shorter equivalents — e.g. `[[NSWindow alloc] init]` + `setStyleMask:`
++  + `setContentSize:` instead of `initWithContentRect:styleMask:backing:defer:`.
++* `BOOL` results only define the low 8 bits: mask them with `BitAnd … 255`.
++* Struct *returns* (`NSRect`, `NSPoint`) are not expressible; only `i64`, `f64` or `void` returns.
++* The same symbol may be imported several times **only with different signatures** (this rule was
++  relaxed for `objc_msgSend`; exact duplicates are still rejected).
++
++Library names stay bare (`RLFF` forbids paths). The macOS backend maps them to install names:
++
++| `lib="..."` | Loaded from |
++|---|---|
++| `libc.so.6`, `libm.so.6`, `libpthread.so.0` | `/usr/lib/libSystem.B.dylib` |
++| `libobjc.A.dylib`, `libsqlite3.dylib`, `libsqlite3.so.0` | `/usr/lib/<name>.dylib` |
++| `AppKit`, `Foundation`, `CoreFoundation`, `CoreGraphics`, `QuartzCore`, `WebKit`, `Metal`, … | `/System/Library/Frameworks/<X>.framework/<X>` |
++| `<Name>.framework` | `/System/Library/Frameworks/<Name>.framework/<Name>` |
++
++## What the backend does
++
++* **Code generation** reuses the AArch64 backend unchanged (it already avoids Apple's reserved `x18`
++  and is fully PC-relative), so all 105 opcodes generate the same machine code as on Linux.
++* **Container** ([`src/macho.rs`](../src/macho.rs)): `MH_EXECUTE | MH_PIE`, `__PAGEZERO`, `__TEXT`
++  (code + rodata), `__DATA` (import GOT), `__LINKEDIT`; `LC_MAIN`, `LC_LOAD_DYLINKER /usr/lib/dyld`,
++  `LC_LOAD_DYLIB` (libSystem first), classic `LC_DYLD_INFO_ONLY` bind opcodes, `LC_BUILD_VERSION`
++  (macOS 11+), and an embedded **ad-hoc, linker-signed SHA-256 code signature** (Apple Silicon
++  refuses unsigned code). Zero external tools or crates.
++* **Syscalls**: every Linux `svc #0` site calls a small shim that renumbers to XNU `svc #0x80`,
++  converts the carry-flag error convention to `-errno`, translates `openat` / `mmap` flags and
++  `AT_FDCWD`, emulates `mremap`, rewrites `struct stat64` into the Linux layout, maps
++  `F_DUPFD_CLOEXEC`, and implements `clock_gettime` through libSystem.
++* **Entry**: dyld calls `main(argc, argv)`; a prologue rebuilds the Linux `_start` stack image the
++  shared code expects.
++* **`rul bundle`** writes `Name.app/Contents/{MacOS/<exe>, Info.plist, PkgInfo}` and re-signs the
++  executable with the bundle identifier.
++
++## C callbacks (`lib="rulcb"`)
++
++Some macOS APIs only work through callbacks (CGEventTap, CFRunLoop sources, `dispatch_*_f`,
++`qsort`…). Declare a pseudo-import whose library is `rulcb` and whose symbol is `func<N>`:
++
++```rls
++ffi 0 lib="rulcb" sym="func3" params=none ret=i64
++node $fp = FfiCall i64x1 a=0      # C function pointer to Func 3
++```
++
++Calling it returns the address of a compiler-generated AAPCS64 thunk that saves the callee-saved
++registers, restores the Rul metadata base (`x28`, stored in an unbound GOT slot at start-up),
++resets the call budget, forwards `x0..x3` as the Func's arguments and returns its result in `x0`.
++Rules: integer/pointer arguments only (up to 4), the callback must run on the main thread while
++Rul code is blocked inside an FFI call (the normal case for run-loop callbacks), and its regions
++are shared with the interrupted code — the verifier does not see the re-entry. Callbacks are
++`aarch64-macos` only; other targets reject them. See
++`examples/macos/callback/dispatch_callback.rls`.
++
++## Menu-bar (agent) apps
++
++`rul bundle` finishes by sealing the whole bundle with `/usr/bin/codesign --sign -` and a designated requirement of `identifier "<bundle id>"`, so privacy permissions (Accessibility, Input Monitoring) are accepted and survive rebuilds.
++
++`rul bundle … --icon AppIcon.icns` copies the icon to `Contents/Resources/AppIcon.icns` and sets `CFBundleIconFile`; `--exe <name>` overrides the executable name (default: the sanitized `--name`, which turns non-ASCII letters into `-`).
++
++`rul bundle … --agent` adds `LSUIElement = true` to `Info.plist`, so the app has no Dock icon
++and lives in the menu bar (`NSStatusItem`). A complete example is the OpenKey-Rul Vietnamese
++input method (separate project), which combines `--agent`, an `NSStatusItem` menu and a
++CGEventTap callback.
++
++## Supported today / not yet
++
++Works on macOS: all structured and columnar compute, regions, functions, `CallIndirect`/`BrTable`,
++const data, `SysArgc`/`SysArgv`, `SysRead`/`SysWrite`/`SysClose`, `SysOpenAt`, `SysStat`,
++`SysClockGettime`, `SysExit`, and `CAP_FFI` into any system library or framework
++(42 of the 50 `RUL50` reference programs pass natively; see `src/v12_macos_tests.rs`).
++
++Rejected at compile time with an `aarch64-macos` error (still Linux-only): sockets, `epoll`,
++`eventfd`, channels and `TaskSpawn`/`TaskJoin` (they need `kqueue`/`ulock`/`pthread` lowering),
++`rul build --shared` (`.dylib` output), and the `Tier 0` out-of-process FFI bridge
++(`rul run --tier0` with `cap FFI`). Use FFI into Foundation/libSystem for networking and threads in
++the meantime.
++
++Other notes:
++
++* `/usr/lib/libcrypto.dylib` deliberately aborts when loaded directly; use CommonCrypto
++  (`CC_SHA256` from `libc.so.6` → libSystem) instead.
++* Apps are ad-hoc signed for local use. For distribution, sign the bundle with a Developer ID
++  (`codesign --deep -s "Developer ID Application: …"`) and notarize as usual.
+diff --git a/examples/macos/callback/dispatch_callback.rls b/examples/macos/callback/dispatch_callback.rls
+new file mode 100644
+index 0000000..97a82c2
+--- /dev/null
++++ b/examples/macos/callback/dispatch_callback.rls
+@@ -0,0 +1,32 @@
++# C-ABI callback demo: Func 0 is exported as a C function pointer (`lib="rulcb" sym="func0"`)
++# and invoked by libdispatch (dispatch_sync_f) twice; the result is (0*10+4)*10+2 = 42.
++#   rul build --target aarch64-macos examples/macos/callback/dispatch_callback.rls
++cap FFI
++ffi 0 lib="rulcb" sym="func0" params=none ret=i64
++ffi 1 lib="libc" sym="dispatch_get_global_queue" params=i64,i64 ret=i64
++ffi 2 lib="libc" sym="dispatch_sync_f" params=i64,i64,i64 ret=void
++proof 1 rule=region_decl target=0 lo=4 hi=4 witness=i64:plain
++proof 2 rule=func_sig target=0 lo=1 hi=i64 witness=i64
++proof 3 rule=func_sig target=1 lo=0 hi=0 witness=i64
++proof 4 rule=func_region_effect func=0 slot=0 pre=owned post=owned
++proof 5 rule=func_region_effect func=1 slot=0 pre=owned post=owned
++node $f0 = Func i64x1 a=0 b=0
++node $x = LocalGet i64x1 a=0 b=0
++node $i0 = ConstI64 i64x1 const_i64=0
++node $old = RegionLoad i64x1 a=0 b=$i0
++node $ten = ConstI64 i64x1 const_i64=10
++node $m = Mul i64x1 a=$old b=$ten
++node $s = Add i64x1 a=$m b=$x
++node $st = RegionStore i64x1 a=0 b=$i0 c=$s
++node $e0 = End i64x1 a=$s b=1
++node $f1 = Func i64x1 a=1 b=0
++node $z = ConstI64 i64x1 const_i64=0
++node $fp = FfiCall i64x1 a=0
++node $q = FfiCall i64x1 a=1 b=$z c=$z
++node $c4 = ConstI64 i64x1 const_i64=4
++node $c2 = ConstI64 i64x1 const_i64=2
++node $r1 = FfiCall i64x1 a=2 b=$q c=$c4 d=$fp
++node $r2 = FfiCall i64x1 a=2 b=$q c=$c2 d=$fp
++node $v = RegionLoad i64x1 a=0 b=$z
++node $e1 = End i64x1 a=$v b=1
++output $f1
+diff --git a/examples/macos/counter/counter.rls b/examples/macos/counter/counter.rls
+new file mode 100644
+index 0000000..6122991
+--- /dev/null
++++ b/examples/macos/counter/counter.rls
+@@ -0,0 +1,541 @@
++# Rul Counter — a native macOS (Cocoa/AppKit) app written in Rul.
++#
++#   rul build --target aarch64-macos examples/macos/counter/counter.rls -o build/counter
++#   rul bundle examples/macos/counter/counter.rls --name "Rul Counter"   # -> build/Rul Counter.app
++#
++# How it works (no callbacks, no Objective-C compiler):
++#   * every AppKit call is objc_msgSend through CAP_FFI, one `ffi` id per C signature;
++#   * the program owns the event loop: nextEventMatchingMask:… -> sendEvent:;
++#   * each NSButton's target is an NSMutableArray and its action is addObject:, so a
++#     click appends the button to the array, which the loop polls and drains.
++#
++# Region slots: 0 = string table (leased, read-only), 1 = 256-byte text scratch buffer.
++cap STDIO|FFI|DIVERGE
++proof 1 rule=loop_bound target=0 lo=0 hi=839 witness=0
++proof 2 rule=region_decl target=0 lo=838 hi=838 witness=u8:plain
++proof 3 rule=region_decl target=1 lo=256 hi=256 witness=u8:plain
++# data seg 0: NSApplication, NSString, NSWindow, NSMenu, NSMenuItem, NSTextField, NSButton, NSMutableArray, ...
++data seg 0 hex "4e534170706c69636174696f6e004e53537472696e67004e5357696e646f77004e534d656e75004e534d656e754974656d004e53546578744669656c64004e53427574746f6e004e534d757461626c654172726179004e5344617465004e53466f6e74007368617265644170706c69636174696f6e0073657441637469766174696f6e506f6c6963793a00616c6c6f6300696e697400696e69745769746855544638537472696e673a00737472696e675769746855544638537472696e673a006164644974656d3a007365745375626d656e753a007365744d61696e4d656e753a00696e6974576974685469746c653a616374696f6e3a6b65794571756976616c656e743a007465726d696e6174653a007365745374796c654d61736b3a00736574436f6e74656e7453697a653a007365745469746c653a0063656e74657200636f6e74656e7456696577006c6162656c57697468537472696e673a007365744672616d653a00626f6c6453797374656d466f6e744f6653697a653a00736574466f6e743a00616464537562766965773a00627574746f6e576974685469746c653a7461726765743a616374696f6e3a006164644f626a6563743a00746578744669656c6457697468537472696e673a006d616b654b6579416e644f7264657246726f6e743a00616374697661746549676e6f72696e674f74686572417070733a0066696e6973684c61756e6368696e670064697374616e74467574757265006e6578744576656e744d61746368696e674d61736b3a756e74696c446174653a696e4d6f64653a646571756575653a0073656e644576656e743a0075706461746557696e646f777300636f756e74006f626a6563744174496e6465783a0072656d6f7665416c6c4f626a6563747300697356697369626c6500736574537472696e6756616c75653a00737472696e6756616c75650055544638537472696e6700736574506c616365686f6c646572537472696e673a0052756c20436f756e74657200517569742052756c20436f756e746572007100436f756e743a203000436f756e743a200048656c6c6f2c2000e28892002b00526573657400477265657400576f726c6400596f7572206e616d65006b434652756e4c6f6f7044656661756c744d6f646500"
++ffi 0 lib="libobjc.A.dylib" sym="objc_getClass" params=ptr_nul ret=i64
++ffi 1 lib="libobjc.A.dylib" sym="sel_registerName" params=ptr_nul ret=i64
++ffi 2 lib="libobjc.A.dylib" sym="objc_msgSend" params=i64,i64 ret=i64
++ffi 3 lib="libobjc.A.dylib" sym="objc_msgSend" params=i64,i64,i64 ret=i64
++ffi 4 lib="libobjc.A.dylib" sym="objc_msgSend" params=i64,i64,i64,i64 ret=i64
++ffi 5 lib="libobjc.A.dylib" sym="objc_msgSend" params=i64,i64,i64,i64,i64 ret=i64
++ffi 6 lib="libobjc.A.dylib" sym="objc_msgSend" params=i64,i64,i64,i64,i64,i64 ret=i64
++ffi 7 lib="libobjc.A.dylib" sym="objc_msgSend" params=i64,i64,f64,f64,f64,f64 ret=i64
++ffi 8 lib="libobjc.A.dylib" sym="objc_msgSend" params=i64,i64,f64,f64 ret=i64
++ffi 9 lib="libobjc.A.dylib" sym="objc_msgSend" params=i64,i64,f64 ret=i64
++ffi 10 lib="libobjc.A.dylib" sym="objc_msgSend" params=i64,i64,ptr_nul ret=i64
++ffi 11 lib="libobjc.A.dylib" sym="objc_autoreleasePoolPush" params=none ret=i64
++ffi 12 lib="libobjc.A.dylib" sym="objc_autoreleasePoolPop" params=i64 ret=void
++ffi 13 lib="AppKit" sym="NSApplicationLoad" params=none ret=i64
++ffi 14 lib="libc.so.6" sym="strlen" params=i64 ret=i64
++ffi 15 lib="libc.so.6" sym="memcpy" params=ptr_mut,i64,i64 ret=i64
++
++# ---- 1. Copy the NUL-separated string table (data seg 0) into region slot 0 ----
++node $c0 = ConstI64 i64x1 const_i64=0
++node $c1 = ConstI64 i64x1 const_i64=1
++node $tlen = ConstDataLen i64x1 a=0 b=0
++node $ti0 = LocalSet i64x1 a=0 b=$c0
++node $tb = Block i64x1 a=0 b=0
++node $tl = Loop i64x1 proof=1 a=0 b=0
++node $ti = LocalGet i64x1 a=0 b=0
++node $tlt = CmpLt maskx1 a=$ti b=$tlen
++node $tdn = MaskNot maskx1 a=$tlt b=0
++node $tex = BrIf i64x1 a=$tdn b=1
++node $tc = ConstDataLoad u8x1 a=0 b=$ti
++node $tst = RegionStore u8x1 a=0 b=$ti c=$tc
++node $ti2 = Add i64x1 a=$ti b=$c1
++node $tsi = LocalSet i64x1 a=0 b=$ti2
++node $tbr = Br i64x1 a=0 b=0
++node $te0 = End i64x1 a=0 b=0
++node $te1 = End i64x1 a=0 b=0
++node $tlease = RegionLease u8x1 a=0 b=0
++
++# ---- 2. Resolve Objective-C classes and selectors ----
++node $appkit_loaded = FfiCall i64x1 a=13 b=none c=none d=none
++node $c14 = ConstI64 i64x1 const_i64=14
++node $p1 = FfiBuf i64x1 a=0 b=ptr_nul c=$c0 d=$c14
++node $cls_NSApplication = FfiCall i64x1 a=0 b=$p1 c=none d=none
++node $c9 = ConstI64 i64x1 const_i64=9
++node $p2 = FfiBuf i64x1 a=0 b=ptr_nul c=$c14 d=$c9
++node $cls_NSString = FfiCall i64x1 a=0 b=$p2 c=none d=none
++node $c23 = ConstI64 i64x1 const_i64=23
++node $p3 = FfiBuf i64x1 a=0 b=ptr_nul c=$c23 d=$c9
++node $cls_NSWindow = FfiCall i64x1 a=0 b=$p3 c=none d=none
++node $c32 = ConstI64 i64x1 const_i64=32
++node $c7 = ConstI64 i64x1 const_i64=7
++node $p4 = FfiBuf i64x1 a=0 b=ptr_nul c=$c32 d=$c7
++node $cls_NSMenu = FfiCall i64x1 a=0 b=$p4 c=none d=none
++node $c39 = ConstI64 i64x1 const_i64=39
++node $c11 = ConstI64 i64x1 const_i64=11
++node $p5 = FfiBuf i64x1 a=0 b=ptr_nul c=$c39 d=$c11
++node $cls_NSMenuItem = FfiCall i64x1 a=0 b=$p5 c=none d=none
++node $c50 = ConstI64 i64x1 const_i64=50
++node $c12 = ConstI64 i64x1 const_i64=12
++node $p6 = FfiBuf i64x1 a=0 b=ptr_nul c=$c50 d=$c12
++node $cls_NSTextField = FfiCall i64x1 a=0 b=$p6 c=none d=none
++node $c62 = ConstI64 i64x1 const_i64=62
++node $p7 = FfiBuf i64x1 a=0 b=ptr_nul c=$c62 d=$c9
++node $cls_NSButton = FfiCall i64x1 a=0 b=$p7 c=none d=none
++node $c71 = ConstI64 i64x1 const_i64=71
++node $c15 = ConstI64 i64x1 const_i64=15
++node $p8 = FfiBuf i64x1 a=0 b=ptr_nul c=$c71 d=$c15
++node $cls_NSMutableArray = FfiCall i64x1 a=0 b=$p8 c=none d=none
++node $c86 = ConstI64 i64x1 const_i64=86
++node $p9 = FfiBuf i64x1 a=0 b=ptr_nul c=$c86 d=$c7
++node $cls_NSDate = FfiCall i64x1 a=0 b=$p9 c=none d=none
++node $c93 = ConstI64 i64x1 const_i64=93
++node $p10 = FfiBuf i64x1 a=0 b=ptr_nul c=$c93 d=$c7
++node $cls_NSFont = FfiCall i64x1 a=0 b=$p10 c=none d=none
++node $c100 = ConstI64 i64x1 const_i64=100
++node $c18 = ConstI64 i64x1 const_i64=18
++node $p11 = FfiBuf i64x1 a=0 b=ptr_nul c=$c100 d=$c18
++node $sel_sharedApplication = FfiCall i64x1 a=1 b=$p11 c=none d=none
++node $c118 = ConstI64 i64x1 const_i64=118
++node $c21 = ConstI64 i64x1 const_i64=21
++node $p12 = FfiBuf i64x1 a=0 b=ptr_nul c=$c118 d=$c21
++node $sel_setActivationPolicy = FfiCall i64x1 a=1 b=$p12 c=none d=none
++node $c139 = ConstI64 i64x1 const_i64=139
++node $c6 = ConstI64 i64x1 const_i64=6
++node $p13 = FfiBuf i64x1 a=0 b=ptr_nul c=$c139 d=$c6
++node $sel_alloc = FfiCall i64x1 a=1 b=$p13 c=none d=none
++node $c145 = ConstI64 i64x1 const_i64=145
++node $c5 = ConstI64 i64x1 const_i64=5
++node $p14 = FfiBuf i64x1 a=0 b=ptr_nul c=$c145 d=$c5
++node $sel_init = FfiCall i64x1 a=1 b=$p14 c=none d=none
++node $c150 = ConstI64 i64x1 const_i64=150
++node $c20 = ConstI64 i64x1 const_i64=20
++node $p15 = FfiBuf i64x1 a=0 b=ptr_nul c=$c150 d=$c20
++node $sel_initWithUTF8String = FfiCall i64x1 a=1 b=$p15 c=none d=none
++node $c170 = ConstI64 i64x1 const_i64=170
++node $c22 = ConstI64 i64x1 const_i64=22
++node $p16 = FfiBuf i64x1 a=0 b=ptr_nul c=$c170 d=$c22
++node $sel_stringWithUTF8String = FfiCall i64x1 a=1 b=$p16 c=none d=none
++node $c192 = ConstI64 i64x1 const_i64=192
++node $p17 = FfiBuf i64x1 a=0 b=ptr_nul c=$c192 d=$c9
++node $sel_addItem = FfiCall i64x1 a=1 b=$p17 c=none d=none
++node $c201 = ConstI64 i64x1 const_i64=201
++node $p18 = FfiBuf i64x1 a=0 b=ptr_nul c=$c201 d=$c12
++node $sel_setSubmenu = FfiCall i64x1 a=1 b=$p18 c=none d=none
++node $c213 = ConstI64 i64x1 const_i64=213
++node $c13 = ConstI64 i64x1 const_i64=13
++node $p19 = FfiBuf i64x1 a=0 b=ptr_nul c=$c213 d=$c13
++node $sel_setMainMenu = FfiCall i64x1 a=1 b=$p19 c=none d=none
++node $c226 = ConstI64 i64x1 const_i64=226
++node $c36 = ConstI64 i64x1 const_i64=36
++node $p20 = FfiBuf i64x1 a=0 b=ptr_nul c=$c226 d=$c36
++node $sel_initWithTitle_action_keyEquivalent = FfiCall i64x1 a=1 b=$p20 c=none d=none
++node $c262 = ConstI64 i64x1 const_i64=262
++node $p21 = FfiBuf i64x1 a=0 b=ptr_nul c=$c262 d=$c11
++node $sel_terminate = FfiCall i64x1 a=1 b=$p21 c=none d=none
++node $c273 = ConstI64 i64x1 const_i64=273
++node $p22 = FfiBuf i64x1 a=0 b=ptr_nul c=$c273 d=$c14
++node $sel_setStyleMask = FfiCall i64x1 a=1 b=$p22 c=none d=none
++node $c287 = ConstI64 i64x1 const_i64=287
++node $c16 = ConstI64 i64x1 const_i64=16
++node $p23 = FfiBuf i64x1 a=0 b=ptr_nul c=$c287 d=$c16
++node $sel_setContentSize = FfiCall i64x1 a=1 b=$p23 c=none d=none
++node $c303 = ConstI64 i64x1 const_i64=303
++node $c10 = ConstI64 i64x1 const_i64=10
++node $p24 = FfiBuf i64x1 a=0 b=ptr_nul c=$c303 d=$c10
++node $sel_setTitle = FfiCall i64x1 a=1 b=$p24 c=none d=none
++node $c313 = ConstI64 i64x1 const_i64=313
++node $p25 = FfiBuf i64x1 a=0 b=ptr_nul c=$c313 d=$c7
++node $sel_center = FfiCall i64x1 a=1 b=$p25 c=none d=none
++node $c320 = ConstI64 i64x1 const_i64=320
++node $p26 = FfiBuf i64x1 a=0 b=ptr_nul c=$c320 d=$c12
++node $sel_contentView = FfiCall i64x1 a=1 b=$p26 c=none d=none
++node $c332 = ConstI64 i64x1 const_i64=332
++node $c17 = ConstI64 i64x1 const_i64=17
++node $p27 = FfiBuf i64x1 a=0 b=ptr_nul c=$c332 d=$c17
++node $sel_labelWithString = FfiCall i64x1 a=1 b=$p27 c=none d=none
++node $c349 = ConstI64 i64x1 const_i64=349
++node $p28 = FfiBuf i64x1 a=0 b=ptr_nul c=$c349 d=$c10
++node $sel_setFrame = FfiCall i64x1 a=1 b=$p28 c=none d=none
++node $c359 = ConstI64 i64x1 const_i64=359
++node $p29 = FfiBuf i64x1 a=0 b=ptr_nul c=$c359 d=$c22
++node $sel_boldSystemFontOfSize = FfiCall i64x1 a=1 b=$p29 c=none d=none
++node $c381 = ConstI64 i64x1 const_i64=381
++node $p30 = FfiBuf i64x1 a=0 b=ptr_nul c=$c381 d=$c9
++node $sel_setFont = FfiCall i64x1 a=1 b=$p30 c=none d=none
++node $c390 = ConstI64 i64x1 const_i64=390
++node $p31 = FfiBuf i64x1 a=0 b=ptr_nul c=$c390 d=$c12
++node $sel_addSubview = FfiCall i64x1 a=1 b=$p31 c=none d=none
++node $c402 = ConstI64 i64x1 const_i64=402
++node $c31 = ConstI64 i64x1 const_i64=31
++node $p32 = FfiBuf i64x1 a=0 b=ptr_nul c=$c402 d=$c31
++node $sel_buttonWithTitle_target_action = FfiCall i64x1 a=1 b=$p32 c=none d=none
++node $c433 = ConstI64 i64x1 const_i64=433
++node $p33 = FfiBuf i64x1 a=0 b=ptr_nul c=$c433 d=$c11
++node $sel_addObject = FfiCall i64x1 a=1 b=$p33 c=none d=none
++node $c444 = ConstI64 i64x1 const_i64=444
++node $p34 = FfiBuf i64x1 a=0 b=ptr_nul c=$c444 d=$c21
++node $sel_textFieldWithString = FfiCall i64x1 a=1 b=$p34 c=none d=none
++node $c465 = ConstI64 i64x1 const_i64=465
++node $p35 = FfiBuf i64x1 a=0 b=ptr_nul c=$c465 d=$c22
++node $sel_makeKeyAndOrderFront = FfiCall i64x1 a=1 b=$p35 c=none d=none
++node $c487 = ConstI64 i64x1 const_i64=487
++node $c27 = ConstI64 i64x1 const_i64=27
++node $p36 = FfiBuf i64x1 a=0 b=ptr_nul c=$c487 d=$c27
++node $sel_activateIgnoringOtherApps = FfiCall i64x1 a=1 b=$p36 c=none d=none
++node $c514 = ConstI64 i64x1 const_i64=514
++node $p37 = FfiBuf i64x1 a=0 b=ptr_nul c=$c514 d=$c16
++node $sel_finishLaunching = FfiCall i64x1 a=1 b=$p37 c=none d=none
++node $c530 = ConstI64 i64x1 const_i64=530
++node $p38 = FfiBuf i64x1 a=0 b=ptr_nul c=$c530 d=$c14
++node $sel_distantFuture = FfiCall i64x1 a=1 b=$p38 c=none d=none
++node $c544 = ConstI64 i64x1 const_i64=544
++node $c48 = ConstI64 i64x1 const_i64=48
++node $p39 = FfiBuf i64x1 a=0 b=ptr_nul c=$c544 d=$c48
++node $sel_nextEventMatchingMask_untilDate_inMode_dequeue = FfiCall i64x1 a=1 b=$p39 c=none d=none
++node $c592 = ConstI64 i64x1 const_i64=592
++node $p40 = FfiBuf i64x1 a=0 b=ptr_nul c=$c592 d=$c11
++node $sel_sendEvent = FfiCall i64x1 a=1 b=$p40 c=none d=none
++node $c603 = ConstI64 i64x1 const_i64=603
++node $p41 = FfiBuf i64x1 a=0 b=ptr_nul c=$c603 d=$c14
++node $sel_updateWindows = FfiCall i64x1 a=1 b=$p41 c=none d=none
++node $c617 = ConstI64 i64x1 const_i64=617
++node $p42 = FfiBuf i64x1 a=0 b=ptr_nul c=$c617 d=$c6
++node $sel_count = FfiCall i64x1 a=1 b=$p42 c=none d=none
++node $c623 = ConstI64 i64x1 const_i64=623
++node $p43 = FfiBuf i64x1 a=0 b=ptr_nul c=$c623 d=$c15
++node $sel_objectAtIndex = FfiCall i64x1 a=1 b=$p43 c=none d=none
++node $c638 = ConstI64 i64x1 const_i64=638
++node $p44 = FfiBuf i64x1 a=0 b=ptr_nul c=$c638 d=$c17
++node $sel_removeAllObjects = FfiCall i64x1 a=1 b=$p44 c=none d=none
++node $c655 = ConstI64 i64x1 const_i64=655
++node $p45 = FfiBuf i64x1 a=0 b=ptr_nul c=$c655 d=$c10
++node $sel_isVisible = FfiCall i64x1 a=1 b=$p45 c=none d=none
++node $c665 = ConstI64 i64x1 const_i64=665
++node $p46 = FfiBuf i64x1 a=0 b=ptr_nul c=$c665 d=$c16
++node $sel_setStringValue = FfiCall i64x1 a=1 b=$p46 c=none d=none
++node $c681 = ConstI64 i64x1 const_i64=681
++node $p47 = FfiBuf i64x1 a=0 b=ptr_nul c=$c681 d=$c12
++node $sel_stringValue = FfiCall i64x1 a=1 b=$p47 c=none d=none
++node $c693 = ConstI64 i64x1 const_i64=693
++node $p48 = FfiBuf i64x1 a=0 b=ptr_nul c=$c693 d=$c11
++node $sel_UTF8String = FfiCall i64x1 a=1 b=$p48 c=none d=none
++node $c704 = ConstI64 i64x1 const_i64=704
++node $p49 = FfiBuf i64x1 a=0 b=ptr_nul c=$c704 d=$c22
++node $sel_setPlaceholderString = FfiCall i64x1 a=1 b=$p49 c=none d=none
++
++# ---- 3. NSApplication + main menu (Cmd+Q) ----
++node $pool0 = FfiCall i64x1 a=11 b=none c=none d=none
++node $app = FfiCall i64x1 a=2 b=$cls_NSApplication c=$sel_sharedApplication d=none
++node $r50 = FfiCall i64x1 a=3 b=$app c=$sel_setActivationPolicy d=$c0
++node $al51 = FfiCall i64x1 a=2 b=$cls_NSMenu c=$sel_alloc d=none
++node $menubar = FfiCall i64x1 a=2 b=$al51 c=$sel_init d=none
++node $al52 = FfiCall i64x1 a=2 b=$cls_NSMenuItem c=$sel_alloc d=none
++node $appitem = FfiCall i64x1 a=2 b=$al52 c=$sel_init d=none
++node $r53 = FfiCall i64x1 a=3 b=$menubar c=$sel_addItem d=$appitem
++node $al54 = FfiCall i64x1 a=2 b=$cls_NSMenu c=$sel_alloc d=none
++node $appmenu = FfiCall i64x1 a=2 b=$al54 c=$sel_init d=none
++node $al55 = FfiCall i64x1 a=2 b=$cls_NSString c=$sel_alloc d=none
++node $c738 = ConstI64 i64x1 const_i64=738
++node $p56 = FfiBuf i64x1 a=0 b=ptr_nul c=$c738 d=$c17
++node $quit_title = FfiCall i64x1 a=10 b=$al55 c=$sel_initWithUTF8String d=$p56
++node $al57 = FfiCall i64x1 a=2 b=$cls_NSString c=$sel_alloc d=none
++node $c755 = ConstI64 i64x1 const_i64=755
++node $c2 = ConstI64 i64x1 const_i64=2
++node $p58 = FfiBuf i64x1 a=0 b=ptr_nul c=$c755 d=$c2
++node $quit_key = FfiCall i64x1 a=10 b=$al57 c=$sel_initWithUTF8String d=$p58
++node $al59 = FfiCall i64x1 a=2 b=$cls_NSMenuItem c=$sel_alloc d=none
++node $ca60 = CallArg i64x1 proof=1 a=$sel_terminate b=$quit_key c=none
++node $quititem = FfiCall i64x1 a=5 b=$al59 c=$sel_initWithTitle_action_keyEquivalent d=$quit_title
++node $r61 = FfiCall i64x1 a=3 b=$appmenu c=$sel_addItem d=$quititem
++node $r62 = FfiCall i64x1 a=3 b=$appitem c=$sel_setSubmenu d=$appmenu
++node $r63 = FfiCall i64x1 a=3 b=$app c=$sel_setMainMenu d=$menubar
++
++# ---- 4. Window: titled | closable | miniaturizable (7), 360x220 ----
++node $al64 = FfiCall i64x1 a=2 b=$cls_NSWindow c=$sel_alloc d=none
++node $win = FfiCall i64x1 a=2 b=$al64 c=$sel_init d=none
++node $r65 = FfiCall i64x1 a=3 b=$win c=$sel_setStyleMask d=$c7
++node $f360_0 = ConstF64 f64x1 const=360.0
++node $f220_0 = ConstF64 f64x1 const=220.0
++node $ca67 = CallArg i64x1 proof=1 a=$f220_0 b=none c=none
++node $r66 = FfiCall i64x1 a=8 b=$win c=$sel_setContentSize d=$f360_0
++node $al69 = FfiCall i64x1 a=2 b=$cls_NSString c=$sel_alloc d=none
++node $c726 = ConstI64 i64x1 const_i64=726
++node $p70 = FfiBuf i64x1 a=0 b=ptr_nul c=$c726 d=$c12
++node $title = FfiCall i64x1 a=10 b=$al69 c=$sel_initWithUTF8String d=$p70
++node $r68 = FfiCall i64x1 a=3 b=$win c=$sel_setTitle d=$title
++node $r71 = FfiCall i64x1 a=2 b=$win c=$sel_center d=none
++node $view = FfiCall i64x1 a=2 b=$win c=$sel_contentView d=none
++node $al72 = FfiCall i64x1 a=2 b=$cls_NSMutableArray c=$sel_alloc d=none
++node $clicks = FfiCall i64x1 a=2 b=$al72 c=$sel_init d=none
++
++# ---- 5. Widgets. Buttons use target=clicks, action=addObject: (no callbacks needed) ----
++node $al73 = FfiCall i64x1 a=2 b=$cls_NSString c=$sel_alloc d=none
++node $c757 = ConstI64 i64x1 const_i64=757
++node $p74 = FfiBuf i64x1 a=0 b=ptr_nul c=$c757 d=$c9
++node $count0 = FfiCall i64x1 a=10 b=$al73 c=$sel_initWithUTF8String d=$p74
++node $label = FfiCall i64x1 a=3 b=$cls_NSTextField c=$sel_labelWithString d=$count0
++node $f20_0 = ConstF64 f64x1 const=20.0
++node $f150_0 = ConstF64 f64x1 const=150.0
++node $f320_0 = ConstF64 f64x1 const=320.0
++node $f44_0 = ConstF64 f64x1 const=44.0
++node $ca76 = CallArg i64x1 proof=1 a=$f150_0 b=$f320_0 c=$f44_0
++node $fr75 = FfiCall i64x1 a=7 b=$label c=$sel_setFrame d=$f20_0
++node $f28_0 = ConstF64 f64x1 const=28.0
++node $font = FfiCall i64x1 a=9 b=$cls_NSFont c=$sel_boldSystemFontOfSize d=$f28_0
++node $r77 = FfiCall i64x1 a=3 b=$label c=$sel_setFont d=$font
++node $r78 = FfiCall i64x1 a=3 b=$view c=$sel_addSubview d=$label
++node $al79 = FfiCall i64x1 a=2 b=$cls_NSString c=$sel_alloc d=none
++node $c782 = ConstI64 i64x1 const_i64=782
++node $c4 = ConstI64 i64x1 const_i64=4
++node $p80 = FfiBuf i64x1 a=0 b=ptr_nul c=$c782 d=$c4
++node $btn_dec_t = FfiCall i64x1 a=10 b=$al79 c=$sel_initWithUTF8String d=$p80
++node $ca81 = CallArg i64x1 proof=1 a=$clicks b=$sel_addObject c=none
++node $btn_dec = FfiCall i64x1 a=5 b=$cls_NSButton c=$sel_buttonWithTitle_target_action d=$btn_dec_t
++node $f100_0 = ConstF64 f64x1 const=100.0
++node $f32_0 = ConstF64 f64x1 const=32.0
++node $ca83 = CallArg i64x1 proof=1 a=$f100_0 b=$f100_0 c=$f32_0
++node $fr82 = FfiCall i64x1 a=7 b=$btn_dec c=$sel_setFrame d=$f20_0
++node $r84 = FfiCall i64x1 a=3 b=$view c=$sel_addSubview d=$btn_dec
++node $al85 = FfiCall i64x1 a=2 b=$cls_NSString c=$sel_alloc d=none
++node $c786 = ConstI64 i64x1 const_i64=786
++node $p86 = FfiBuf i64x1 a=0 b=ptr_nul c=$c786 d=$c2
++node $btn_inc_t = FfiCall i64x1 a=10 b=$al85 c=$sel_initWithUTF8String d=$p86
++node $ca87 = CallArg i64x1 proof=1 a=$clicks b=$sel_addObject c=none
++node $btn_inc = FfiCall i64x1 a=5 b=$cls_NSButton c=$sel_buttonWithTitle_target_action d=$btn_inc_t
++node $f130_0 = ConstF64 f64x1 const=130.0
++node $ca89 = CallArg i64x1 proof=1 a=$f100_0 b=$f100_0 c=$f32_0
++node $fr88 = FfiCall i64x1 a=7 b=$btn_inc c=$sel_setFrame d=$f130_0
++node $r90 = FfiCall i64x1 a=3 b=$view c=$sel_addSubview d=$btn_inc
++node $al91 = FfiCall i64x1 a=2 b=$cls_NSString c=$sel_alloc d=none
++node $c788 = ConstI64 i64x1 const_i64=788
++node $p92 = FfiBuf i64x1 a=0 b=ptr_nul c=$c788 d=$c6
++node $btn_reset_t = FfiCall i64x1 a=10 b=$al91 c=$sel_initWithUTF8String d=$p92
++node $ca93 = CallArg i64x1 proof=1 a=$clicks b=$sel_addObject c=none
++node $btn_reset = FfiCall i64x1 a=5 b=$cls_NSButton c=$sel_buttonWithTitle_target_action d=$btn_reset_t
++node $f240_0 = ConstF64 f64x1 const=240.0
++node $ca95 = CallArg i64x1 proof=1 a=$f100_0 b=$f100_0 c=$f32_0
++node $fr94 = FfiCall i64x1 a=7 b=$btn_reset c=$sel_setFrame d=$f240_0
++node $r96 = FfiCall i64x1 a=3 b=$view c=$sel_addSubview d=$btn_reset
++node $al97 = FfiCall i64x1 a=2 b=$cls_NSString c=$sel_alloc d=none
++node $c800 = ConstI64 i64x1 const_i64=800
++node $p98 = FfiBuf i64x1 a=0 b=ptr_nul c=$c800 d=$c6
++node $world = FfiCall i64x1 a=10 b=$al97 c=$sel_initWithUTF8String d=$p98
++node $field = FfiCall i64x1 a=3 b=$cls_NSTextField c=$sel_textFieldWithString d=$world
++node $al100 = FfiCall i64x1 a=2 b=$cls_NSString c=$sel_alloc d=none
++node $c806 = ConstI64 i64x1 const_i64=806
++node $p101 = FfiBuf i64x1 a=0 b=ptr_nul c=$c806 d=$c10
++node $ph = FfiCall i64x1 a=10 b=$al100 c=$sel_initWithUTF8String d=$p101
++node $r99 = FfiCall i64x1 a=3 b=$field c=$sel_setPlaceholderString d=$ph
++node $f50_0 = ConstF64 f64x1 const=50.0
++node $f210_0 = ConstF64 f64x1 const=210.0
++node $f24_0 = ConstF64 f64x1 const=24.0
++node $ca103 = CallArg i64x1 proof=1 a=$f50_0 b=$f210_0 c=$f24_0
++node $fr102 = FfiCall i64x1 a=7 b=$field c=$sel_setFrame d=$f20_0
++node $r104 = FfiCall i64x1 a=3 b=$view c=$sel_addSubview d=$field
++node $al105 = FfiCall i64x1 a=2 b=$cls_NSString c=$sel_alloc d=none
++node $c794 = ConstI64 i64x1 const_i64=794
++node $p106 = FfiBuf i64x1 a=0 b=ptr_nul c=$c794 d=$c6
++node $btn_greet_t = FfiCall i64x1 a=10 b=$al105 c=$sel_initWithUTF8String d=$p106
++node $ca107 = CallArg i64x1 proof=1 a=$clicks b=$sel_addObject c=none
++node $btn_greet = FfiCall i64x1 a=5 b=$cls_NSButton c=$sel_buttonWithTitle_target_action d=$btn_greet_t
++node $f46_0 = ConstF64 f64x1 const=46.0
++node $ca109 = CallArg i64x1 proof=1 a=$f46_0 b=$f100_0 c=$f32_0
++node $fr108 = FfiCall i64x1 a=7 b=$btn_greet c=$sel_setFrame d=$f240_0
++node $r110 = FfiCall i64x1 a=3 b=$view c=$sel_addSubview d=$btn_greet
++node $r111 = FfiCall i64x1 a=3 b=$win c=$sel_makeKeyAndOrderFront d=$c0
++node $r112 = FfiCall i64x1 a=3 b=$app c=$sel_activateIgnoringOtherApps d=$c1
++node $r113 = FfiCall i64x1 a=2 b=$app c=$sel_finishLaunching d=none
++node $al114 = FfiCall i64x1 a=2 b=$cls_NSString c=$sel_alloc d=none
++node $c816 = ConstI64 i64x1 const_i64=816
++node $p115 = FfiBuf i64x1 a=0 b=ptr_nul c=$c816 d=$c22
++node $mode = FfiCall i64x1 a=10 b=$al114 c=$sel_initWithUTF8String d=$p115
++node $future = FfiCall i64x1 a=2 b=$cls_NSDate c=$sel_distantFuture d=none
++node $cm1 = ConstI64 i64x1 const_i64=-1
++node $c255 = ConstI64 i64x1 const_i64=255
++node $c200 = ConstI64 i64x1 const_i64=200
++node $cnt0 = LocalSet i64x1 a=0 b=$c0
++
++# ---- 6. Event loop (cap DIVERGE: unbounded) ----
++node $eb = Block i64x1 a=0 b=0
++node $el = Loop i64x1 proof=0 a=0 b=0
++node $pool = FfiCall i64x1 a=11 b=none c=none d=none
++node $ca116 = CallArg i64x1 proof=1 a=$future b=$mode c=$c1
++node $ev = FfiCall i64x1 a=6 b=$app c=$sel_nextEventMatchingMask_untilDate_inMode_dequeue d=$cm1
++node $has_ev = CmpEq maskx1 a=$ev b=$c0
++node $has_ev2 = MaskNot maskx1 a=$has_ev b=0
++node $if_ev = If i64x1 a=$has_ev2 b=0
++node $r117 = FfiCall i64x1 a=3 b=$app c=$sel_sendEvent d=$ev
++node $end_ev = End i64x1 a=0 b=0
++node $r118 = FfiCall i64x1 a=2 b=$app c=$sel_updateWindows d=none
++node $mode0 = LocalSet i64x1 a=1 b=$c0
++node $nclicks = FfiCall i64x1 a=2 b=$clicks c=$sel_count d=none
++node $any_click = CmpGt maskx1 a=$nclicks b=$c0
++node $if_click = If i64x1 a=$any_click b=0
++node $sender = FfiCall i64x1 a=3 b=$clicks c=$sel_objectAtIndex d=$c0
++node $r119 = FfiCall i64x1 a=2 b=$clicks c=$sel_removeAllObjects d=none
++node $is_inc = CmpEq maskx1 a=$sender b=$btn_inc
++node $if_inc = If i64x1 a=$is_inc b=0
++node $ci_get = LocalGet i64x1 a=0 b=0
++node $ci_new = Add i64x1 a=$ci_get b=$c1
++node $ci_set = LocalSet i64x1 a=0 b=$ci_new
++node $ci_m = LocalSet i64x1 a=1 b=$c1
++node $end_inc = End i64x1 a=0 b=0
++node $is_dec = CmpEq maskx1 a=$sender b=$btn_dec
++node $if_dec = If i64x1 a=$is_dec b=0
++node $cd_get = LocalGet i64x1 a=0 b=0
++node $cd_new = Sub i64x1 a=$cd_get b=$c1
++node $cd_set = LocalSet i64x1 a=0 b=$cd_new
++node $cd_m = LocalSet i64x1 a=1 b=$c1
++node $end_dec = End i64x1 a=0 b=0
++node $is_rst = CmpEq maskx1 a=$sender b=$btn_reset
++node $if_rst = If i64x1 a=$is_rst b=0
++node $cr_set = LocalSet i64x1 a=0 b=$c0
++node $cr_m = LocalSet i64x1 a=1 b=$c1
++node $end_rst = End i64x1 a=0 b=0
++node $is_greet = CmpEq maskx1 a=$sender b=$btn_greet
++node $if_greet = If i64x1 a=$is_greet b=0
++node $cg_m = LocalSet i64x1 a=1 b=$c2
++node $end_greet = End i64x1 a=0 b=0
++node $end_click = End i64x1 a=0 b=0
++
++# ---- 7a. Label = "Count: <n>" ----
++node $lm1 = LocalGet i64x1 a=1 b=0
++node $is_m1 = CmpEq maskx1 a=$lm1 b=$c1
++node $if_m1 = If i64x1 a=$is_m1 b=0
++node $fc_p0 = LocalSet i64x1 a=2 b=$c0
++node $fc_pb = Block i64x1 a=0 b=0
++node $fc_pl = Loop i64x1 proof=0 a=0 b=0
++node $fc_pi = LocalGet i64x1 a=2 b=0
++node $fc_plt = CmpLt maskx1 a=$fc_pi b=$c7
++node $fc_pdn = MaskNot maskx1 a=$fc_plt b=0
++node $fc_pex = BrIf i64x1 a=$fc_pdn b=1
++node $c766 = ConstI64 i64x1 const_i64=766
++node $fc_psrc = Add i64x1 a=$fc_pi b=$c766
++node $fc_pc = ConstDataLoad u8x1 a=0 b=$fc_psrc
++node $fc_pst = RegionStore u8x1 a=1 b=$fc_pi c=$fc_pc
++node $fc_pi2 = Add i64x1 a=$fc_pi b=$c1
++node $fc_psi = LocalSet i64x1 a=2 b=$fc_pi2
++node $fc_pbr = Br i64x1 a=0 b=0
++node $fc_pe0 = End i64x1 a=0 b=0
++node $fc_pe1 = End i64x1 a=0 b=0
++node $fc_pos0 = LocalSet i64x1 a=3 b=$c7
++node $fc_v0 = LocalGet i64x1 a=0 b=0
++node $fc_vs = LocalSet i64x1 a=4 b=$fc_v0
++node $fc_neg = CmpLt maskx1 a=$fc_v0 b=$c0
++node $fc_ifn = If i64x1 a=$fc_neg b=0
++node $c45 = ConstI64 i64x1 const_i64=45
++node $fc_minus = Cast u8x1 a=$c45 b=0
++node $fc_stm = RegionStore u8x1 a=1 b=$c7 c=$fc_minus
++node $fc_abs = Sub i64x1 a=$c0 b=$fc_v0
++node $fc_abss = LocalSet i64x1 a=4 b=$fc_abs
++node $fc_pos1 = Add i64x1 a=$c7 b=$c1
++node $fc_pos1s = LocalSet i64x1 a=3 b=$fc_pos1
++node $fc_endn = End i64x1 a=0 b=0
++node $fc_k0 = LocalSet i64x1 a=5 b=$c0
++node $fc_db = Block i64x1 a=0 b=0
++node $fc_dl = Loop i64x1 proof=0 a=0 b=0
++node $fc_v = LocalGet i64x1 a=4 b=0
++node $fc_k = LocalGet i64x1 a=5 b=0
++node $fc_d = Rem i64x1 a=$fc_v b=$c10
++node $fc_ch = Add i64x1 a=$fc_d b=$c48
++node $fc_chb = Cast u8x1 a=$fc_ch b=0
++node $c128 = ConstI64 i64x1 const_i64=128
++node $fc_at = Add i64x1 a=$fc_k b=$c128
++node $fc_st = RegionStore u8x1 a=1 b=$fc_at c=$fc_chb
++node $fc_k2 = Add i64x1 a=$fc_k b=$c1
++node $fc_ks = LocalSet i64x1 a=5 b=$fc_k2
++node $fc_q = Div i64x1 a=$fc_v b=$c10
++node $fc_qs = LocalSet i64x1 a=4 b=$fc_q
++node $fc_done = CmpEq maskx1 a=$fc_q b=$c0
++node $fc_dex = BrIf i64x1 a=$fc_done b=1
++node $fc_dbr = Br i64x1 a=0 b=0
++node $fc_de0 = End i64x1 a=0 b=0
++node $fc_de1 = End i64x1 a=0 b=0
++node $fc_j0 = LocalSet i64x1 a=6 b=$c0
++node $fc_rb = Block i64x1 a=0 b=0
++node $fc_rl = Loop i64x1 proof=0 a=0 b=0
++node $fc_j = LocalGet i64x1 a=6 b=0
++node $fc_kk = LocalGet i64x1 a=5 b=0
++node $fc_jlt = CmpLt maskx1 a=$fc_j b=$fc_kk
++node $fc_jdn = MaskNot maskx1 a=$fc_jlt b=0
++node $fc_jex = BrIf i64x1 a=$fc_jdn b=1
++node $c127 = ConstI64 i64x1 const_i64=127
++node $fc_s1 = Add i64x1 a=$fc_kk b=$c127
++node $fc_s2 = Sub i64x1 a=$fc_s1 b=$fc_j
++node $fc_rc = RegionLoad u8x1 a=1 b=$fc_s2
++node $fc_pp = LocalGet i64x1 a=3 b=0
++node $fc_dst = Add i64x1 a=$fc_pp b=$fc_j
++node $fc_rst = RegionStore u8x1 a=1 b=$fc_dst c=$fc_rc
++node $fc_j2 = Add i64x1 a=$fc_j b=$c1
++node $fc_js = LocalSet i64x1 a=6 b=$fc_j2
++node $fc_rbr = Br i64x1 a=0 b=0
++node $fc_re0 = End i64x1 a=0 b=0
++node $fc_re1 = End i64x1 a=0 b=0
++node $fc_pe = LocalGet i64x1 a=3 b=0
++node $fc_ke = LocalGet i64x1 a=5 b=0
++node $fc_end = Add i64x1 a=$fc_pe b=$fc_ke
++node $fc_nul = Cast u8x1 a=$c0 b=0
++node $fc_stz = RegionStore u8x1 a=1 b=$fc_end c=$fc_nul
++node $fc_len = Add i64x1 a=$fc_end b=$c1
++node $fc_ls = RegionLease u8x1 a=1 b=0
++node $fc_buf = FfiBuf i64x1 a=1 b=ptr_nul c=$c0 d=$fc_len
++node $fc_ns = FfiCall i64x1 a=10 b=$cls_NSString c=$sel_stringWithUTF8String d=$fc_buf
++node $fc_le = RegionEndLease u8x1 a=1 b=0
++node $r120 = FfiCall i64x1 a=3 b=$label c=$sel_setStringValue d=$fc_ns
++node $end_m1 = End i64x1 a=0 b=0
++
++# ---- 7b. Label = "Hello, <name>!" (reads the NSTextField) ----
++node $lm2 = LocalGet i64x1 a=1 b=0
++node $is_m2 = CmpEq maskx1 a=$lm2 b=$c2
++node $if_m2 = If i64x1 a=$is_m2 b=0
++node $gr_p0 = LocalSet i64x1 a=2 b=$c0
++node $gr_pb = Block i64x1 a=0 b=0
++node $gr_pl = Loop i64x1 proof=0 a=0 b=0
++node $gr_pi = LocalGet i64x1 a=2 b=0
++node $gr_plt = CmpLt maskx1 a=$gr_pi b=$c7
++node $gr_pdn = MaskNot maskx1 a=$gr_plt b=0
++node $gr_pex = BrIf i64x1 a=$gr_pdn b=1
++node $c774 = ConstI64 i64x1 const_i64=774
++node $gr_psrc = Add i64x1 a=$gr_pi b=$c774
++node $gr_pc = ConstDataLoad u8x1 a=0 b=$gr_psrc
++node $gr_pst = RegionStore u8x1 a=1 b=$gr_pi c=$gr_pc
++node $gr_pi2 = Add i64x1 a=$gr_pi b=$c1
++node $gr_psi = LocalSet i64x1 a=2 b=$gr_pi2
++node $gr_pbr = Br i64x1 a=0 b=0
++node $gr_pe0 = End i64x1 a=0 b=0
++node $gr_pe1 = End i64x1 a=0 b=0
++node $gr_sv = FfiCall i64x1 a=2 b=$field c=$sel_stringValue d=none
++node $gr_u8 = FfiCall i64x1 a=2 b=$gr_sv c=$sel_UTF8String d=none
++node $gr_n0 = FfiCall i64x1 a=14 b=$gr_u8 c=none d=none
++node $gr_big = CmpGt maskx1 a=$gr_n0 b=$c200
++node $gr_nsel = LocalSet i64x1 a=7 b=$gr_n0
++node $gr_ifbig = If i64x1 a=$gr_big b=0
++node $gr_clamp = LocalSet i64x1 a=7 b=$c200
++node $gr_endbig = End i64x1 a=0 b=0
++node $gr_n = LocalGet i64x1 a=7 b=0
++node $gr_dst = FfiBuf i64x1 a=1 b=ptr_mut c=$c7 d=$gr_n
++node $gr_cp = FfiCall i64x1 a=15 b=$gr_dst c=$gr_u8 d=$gr_n
++node $gr_bang_at = Add i64x1 a=$c7 b=$gr_n
++node $c33 = ConstI64 i64x1 const_i64=33
++node $gr_bang = Cast u8x1 a=$c33 b=0
++node $gr_stb = RegionStore u8x1 a=1 b=$gr_bang_at c=$gr_bang
++node $gr_nul_at = Add i64x1 a=$gr_bang_at b=$c1
++node $gr_nul = Cast u8x1 a=$c0 b=0
++node $gr_stn = RegionStore u8x1 a=1 b=$gr_nul_at c=$gr_nul
++node $gr_len = Add i64x1 a=$gr_nul_at b=$c1
++node $gr_ls = RegionLease u8x1 a=1 b=0
++node $gr_buf = FfiBuf i64x1 a=1 b=ptr_nul c=$c0 d=$gr_len
++node $gr_ns = FfiCall i64x1 a=10 b=$cls_NSString c=$sel_stringWithUTF8String d=$gr_buf
++node $gr_le = RegionEndLease u8x1 a=1 b=0
++node $r121 = FfiCall i64x1 a=3 b=$label c=$sel_setStringValue d=$gr_ns
++node $end_m2 = End i64x1 a=0 b=0
++
++# ---- 8. Drain the autorelease pool; leave the loop once the window is closed ----
++node $vis_raw = FfiCall i64x1 a=2 b=$win c=$sel_isVisible d=none
++node $vis = BitAnd i64x1 a=$vis_raw b=$c255
++node $r122 = FfiCall i64x1 a=12 b=$pool c=none d=none
++node $closed = CmpEq maskx1 a=$vis b=$c0
++node $eex = BrIf i64x1 a=$closed b=1
++node $ebr = Br i64x1 a=0 b=0
++node $ee0 = End i64x1 a=0 b=0
++node $ee1 = End i64x1 a=0 b=0
++node $bye = SysExit i64x1 a=$c0 b=0
++output $c0
+diff --git a/examples/macos/counter/gen_counter.py b/examples/macos/counter/gen_counter.py
+new file mode 100644
+index 0000000..0489e4a
+--- /dev/null
++++ b/examples/macos/counter/gen_counter.py
+@@ -0,0 +1,478 @@
++#!/usr/bin/env python3
++"""Generates examples/macos/counter/counter.rls — a native Cocoa app written in Rul.
++
++Usage: python3 examples/macos/counter/gen_counter.py examples/macos/counter/counter.rls
++"""
++import sys
++
++out_path = sys.argv[1]
++
++# ---------------------------------------------------------------- string table
++strings = []          # (key, bytes)
++str_index = {}
++
++
++def S(text):
++    """Register a NUL-terminated C string in data seg 0, return its key."""
++    if text not in str_index:
++        str_index[text] = len(strings)
++        strings.append((text, text.encode("utf-8") + b"\0"))
++    return text
++
++
++def str_off(text):
++    off = 0
++    for t, b in strings:
++        if t == text:
++            return off, len(b)
++        off += len(b)
++    raise KeyError(text)
++
++
++# ---------------------------------------------------------------- node emitter
++body = []
++consts = {}
++uid = [0]
++
++
++def emit(line=""):
++    body.append(line)
++
++
++def comment(text):
++    emit("")
++    emit(f"# {text}")
++
++
++def fresh(prefix):
++    uid[0] += 1
++    return f"{prefix}{uid[0]}"
++
++
++def ci(v):
++    key = ("i", v)
++    if key not in consts:
++        name = f"c{v}".replace("-", "m")
++        consts[key] = name
++        emit(f"node ${name} = ConstI64 i64x1 const_i64={v}")
++    return "$" + consts[key]
++
++
++def cf(v):
++    key = ("f", v)
++    if key not in consts:
++        name = ("f" + str(v)).replace(".", "_").replace("-", "m")
++        consts[key] = name
++        emit(f"node ${name} = ConstF64 f64x1 const={v}")
++    return "$" + consts[key]
++
++
++def node(name, text):
++    emit(f"node ${name} = {text}")
++    return "$" + name
++
++
++FFI = {}
++ffi_lines = []
++
++
++def ffi(key, lib, sym, params, ret):
++    FFI[key] = len(ffi_lines)
++    ffi_lines.append(f'ffi {len(ffi_lines)} lib="{lib}" sym="{sym}" params={params} ret={ret}')
++
++
++def call(name, key, args, lane="i64x1"):
++    fid = FFI[key]
++    if len(args) > 3:
++        rest = args[3:] + ["none"] * (3 - len(args[3:]))
++        emit(f"node ${fresh('ca')} = CallArg i64x1 proof=1 a={rest[0]} b={rest[1]} c={rest[2]}")
++    first = args[:3] + ["none"] * (3 - len(args[:3]))
++    return node(name, f"FfiCall {lane} a={fid} b={first[0]} c={first[1]} d={first[2]}")
++
++
++# C-string pointers into the (permanently leased) string-table region slot 0.
++cstr_nodes = {}
++
++
++def cstr(text):
++    if text not in cstr_nodes:
++        off, ln = str_off(text)
++        name = fresh("p")
++        emit(f"node ${name} = FfiBuf i64x1 a=0 b=ptr_nul c={ci(off)} d={ci(ln)}")
++        cstr_nodes[text] = "$" + name
++    return cstr_nodes[text]
++
++
++classes = {}
++sels = {}
++
++
++def cls(n):
++    return classes[n]
++
++
++def sel(n):
++    return sels[n]
++
++
++def msg(name, recv, selector, *args):
++    key = {0: "msg0", 1: "msg1", 2: "msg2", 3: "msg3", 4: "msg4"}[len(args)]
++    return call(name, key, [recv, sel(selector), *args])
++
++
++def nsstring(name, text):
++    """Owned (+1) NSString from a static C string."""
++    a = msg(fresh("al"), cls("NSString"), "alloc")
++    return call(name, "msg_cstr", [a, sel("initWithUTF8String:"), cstr(text)])
++
++
++def frame(view, x, y, w, h):
++    call(fresh("fr"), "msg_rect", [view, sel("setFrame:"), cf(x), cf(y), cf(w), cf(h)])
++
++
++# ---------------------------------------------------------------- FFI imports
++ffi("getClass", "libobjc.A.dylib", "objc_getClass", "ptr_nul", "i64")
++ffi("selReg", "libobjc.A.dylib", "sel_registerName", "ptr_nul", "i64")
++ffi("msg0", "libobjc.A.dylib", "objc_msgSend", "i64,i64", "i64")
++ffi("msg1", "libobjc.A.dylib", "objc_msgSend", "i64,i64,i64", "i64")
++ffi("msg2", "libobjc.A.dylib", "objc_msgSend", "i64,i64,i64,i64", "i64")
++ffi("msg3", "libobjc.A.dylib", "objc_msgSend", "i64,i64,i64,i64,i64", "i64")
++ffi("msg4", "libobjc.A.dylib", "objc_msgSend", "i64,i64,i64,i64,i64,i64", "i64")
++ffi("msg_rect", "libobjc.A.dylib", "objc_msgSend", "i64,i64,f64,f64,f64,f64", "i64")
++ffi("msg_size", "libobjc.A.dylib", "objc_msgSend", "i64,i64,f64,f64", "i64")
++ffi("msg_f", "libobjc.A.dylib", "objc_msgSend", "i64,i64,f64", "i64")
++ffi("msg_cstr", "libobjc.A.dylib", "objc_msgSend", "i64,i64,ptr_nul", "i64")
++ffi("pool_push", "libobjc.A.dylib", "objc_autoreleasePoolPush", "none", "i64")
++ffi("pool_pop", "libobjc.A.dylib", "objc_autoreleasePoolPop", "i64", "void")
++ffi("appkit", "AppKit", "NSApplicationLoad", "none", "i64")
++ffi("strlen", "libc.so.6", "strlen", "i64", "i64")
++ffi("memcpy", "libc.so.6", "memcpy", "ptr_mut,i64,i64", "i64")
++
++CLASSES = ["NSApplication", "NSString", "NSWindow", "NSMenu", "NSMenuItem", "NSTextField",
++           "NSButton", "NSMutableArray", "NSDate", "NSFont"]
++SELECTORS = ["sharedApplication", "setActivationPolicy:", "alloc", "init", "initWithUTF8String:",
++             "stringWithUTF8String:", "addItem:", "setSubmenu:", "setMainMenu:",
++             "initWithTitle:action:keyEquivalent:", "terminate:", "setStyleMask:",
++             "setContentSize:", "setTitle:", "center", "contentView", "labelWithString:",
++             "setFrame:", "boldSystemFontOfSize:", "setFont:", "addSubview:",
++             "buttonWithTitle:target:action:", "addObject:", "textFieldWithString:",
++             "makeKeyAndOrderFront:", "activateIgnoringOtherApps:", "finishLaunching",
++             "distantFuture", "nextEventMatchingMask:untilDate:inMode:dequeue:", "sendEvent:",
++             "updateWindows", "count", "objectAtIndex:", "removeAllObjects", "isVisible",
++             "setStringValue:", "stringValue", "UTF8String", "setPlaceholderString:"]
++TEXTS = ["Rul Counter", "Quit Rul Counter", "q", "Count: 0", "Count: ", "Hello, ",
++         "−", "+", "Reset", "Greet", "World", "Your name", "kCFRunLoopDefaultMode"]
++for t in CLASSES + SELECTORS + TEXTS:
++    S(t)
++
++# ---------------------------------------------------------------- program body
++comment("---- 1. Copy the NUL-separated string table (data seg 0) into region slot 0 ----")
++z = ci(0)
++one = ci(1)
++node("tlen", "ConstDataLen i64x1 a=0 b=0")
++node("ti0", f"LocalSet i64x1 a=0 b={z}")
++node("tb", "Block i64x1 a=0 b=0")
++node("tl", "Loop i64x1 proof=1 a=0 b=0")
++node("ti", "LocalGet i64x1 a=0 b=0")
++node("tlt", "CmpLt maskx1 a=$ti b=$tlen")
++node("tdn", "MaskNot maskx1 a=$tlt b=0")
++node("tex", "BrIf i64x1 a=$tdn b=1")
++node("tc", "ConstDataLoad u8x1 a=0 b=$ti")
++node("tst", "RegionStore u8x1 a=0 b=$ti c=$tc")
++node("ti2", f"Add i64x1 a=$ti b={one}")
++node("tsi", "LocalSet i64x1 a=0 b=$ti2")
++node("tbr", "Br i64x1 a=0 b=0")
++node("te0", "End i64x1 a=0 b=0")
++node("te1", "End i64x1 a=0 b=0")
++node("tlease", "RegionLease u8x1 a=0 b=0")
++
++comment("---- 2. Resolve Objective-C classes and selectors ----")
++call("appkit_loaded", "appkit", [])
++for c in CLASSES:
++    classes[c] = call("cls_" + c, "getClass", [cstr(c)])
++for s in SELECTORS:
++    sels[s] = call("sel_" + s.replace(":", "_").rstrip("_"), "selReg", [cstr(s)])
++
++comment("---- 3. NSApplication + main menu (Cmd+Q) ----")
++call("pool0", "pool_push", [])
++app = msg("app", cls("NSApplication"), "sharedApplication")
++msg(fresh("r"), app, "setActivationPolicy:", z)
++mb = msg("menubar", msg(fresh("al"), cls("NSMenu"), "alloc"), "init")
++ai = msg("appitem", msg(fresh("al"), cls("NSMenuItem"), "alloc"), "init")
++msg(fresh("r"), mb, "addItem:", ai)
++am = msg("appmenu", msg(fresh("al"), cls("NSMenu"), "alloc"), "init")
++qt = nsstring("quit_title", "Quit Rul Counter")
++qk = nsstring("quit_key", "q")
++qi = msg("quititem", msg(fresh("al"), cls("NSMenuItem"), "alloc"),
++         "initWithTitle:action:keyEquivalent:", qt, sel("terminate:"), qk)
++msg(fresh("r"), am, "addItem:", qi)
++msg(fresh("r"), ai, "setSubmenu:", am)
++msg(fresh("r"), app, "setMainMenu:", mb)
++
++comment("---- 4. Window: titled | closable | miniaturizable (7), 360x220 ----")
++win = msg("win", msg(fresh("al"), cls("NSWindow"), "alloc"), "init")
++msg(fresh("r"), win, "setStyleMask:", ci(7))
++call(fresh("r"), "msg_size", [win, sel("setContentSize:"), cf(360.0), cf(220.0)])
++msg(fresh("r"), win, "setTitle:", nsstring("title", "Rul Counter"))
++msg(fresh("r"), win, "center")
++view = msg("view", win, "contentView")
++clicks = msg("clicks", msg(fresh("al"), cls("NSMutableArray"), "alloc"), "init")
++add_sel = sel("addObject:")
++
++comment("---- 5. Widgets. Buttons use target=clicks, action=addObject: (no callbacks needed) ----")
++lbl = msg("label", cls("NSTextField"), "labelWithString:", nsstring("count0", "Count: 0"))
++frame(lbl, 20.0, 150.0, 320.0, 44.0)
++font = call("font", "msg_f", [cls("NSFont"), sel("boldSystemFontOfSize:"), cf(28.0)])
++msg(fresh("r"), lbl, "setFont:", font)
++msg(fresh("r"), view, "addSubview:", lbl)
++
++
++def button(name, title, x, y, w):
++    b = msg(name, cls("NSButton"), "buttonWithTitle:target:action:",
++            nsstring(name + "_t", title), clicks, add_sel)
++    frame(b, x, y, w, 32.0)
++    msg(fresh("r"), view, "addSubview:", b)
++    return b
++
++
++bdec = button("btn_dec", "−", 20.0, 100.0, 100.0)
++binc = button("btn_inc", "+", 130.0, 100.0, 100.0)
++brst = button("btn_reset", "Reset", 240.0, 100.0, 100.0)
++fld = msg("field", cls("NSTextField"), "textFieldWithString:", nsstring("world", "World"))
++msg(fresh("r"), fld, "setPlaceholderString:", nsstring("ph", "Your name"))
++frame(fld, 20.0, 50.0, 210.0, 24.0)
++msg(fresh("r"), view, "addSubview:", fld)
++bgreet = button("btn_greet", "Greet", 240.0, 46.0, 100.0)
++
++msg(fresh("r"), win, "makeKeyAndOrderFront:", z)
++msg(fresh("r"), app, "activateIgnoringOtherApps:", one)
++msg(fresh("r"), app, "finishLaunching")
++mode = nsstring("mode", "kCFRunLoopDefaultMode")
++future = msg("future", cls("NSDate"), "distantFuture")
++mask_any = ci(-1)
++c255 = ci(255)
++c10 = ci(10)
++c48 = ci(48)
++c200 = ci(200)
++
++# locals: 0 = counter, 1 = label mode (0 none, 1 count, 2 greet), 2..7 scratch
++node("cnt0", f"LocalSet i64x1 a=0 b={z}")
++
++comment("---- 6. Event loop (cap DIVERGE: unbounded) ----")
++node("eb", "Block i64x1 a=0 b=0")
++node("el", "Loop i64x1 proof=0 a=0 b=0")
++call("pool", "pool_push", [])
++ev = msg("ev", app, "nextEventMatchingMask:untilDate:inMode:dequeue:", mask_any, future, mode, one)
++node("has_ev", f"CmpEq maskx1 a=$ev b={z}")
++node("has_ev2", "MaskNot maskx1 a=$has_ev b=0")
++node("if_ev", "If i64x1 a=$has_ev2 b=0")
++msg(fresh("r"), app, "sendEvent:", ev)
++node("end_ev", "End i64x1 a=0 b=0")
++msg(fresh("r"), app, "updateWindows")
++node("mode0", f"LocalSet i64x1 a=1 b={z}")
++
++n = msg("nclicks", clicks, "count")
++node("any_click", f"CmpGt maskx1 a=$nclicks b={z}")
++node("if_click", "If i64x1 a=$any_click b=0")
++snd = msg("sender", clicks, "objectAtIndex:", z)
++msg(fresh("r"), clicks, "removeAllObjects")
++
++
++def on_button(btn, tag, body_fn):
++    node(f"is_{tag}", f"CmpEq maskx1 a=$sender b={btn}")
++    node(f"if_{tag}", f"If i64x1 a=$is_{tag} b=0")
++    body_fn()
++    node(f"end_{tag}", "End i64x1 a=0 b=0")
++
++
++def inc():
++    node("ci_get", "LocalGet i64x1 a=0 b=0")
++    node("ci_new", f"Add i64x1 a=$ci_get b={one}")
++    node("ci_set", "LocalSet i64x1 a=0 b=$ci_new")
++    node("ci_m", f"LocalSet i64x1 a=1 b={one}")
++
++
++def dec():
++    node("cd_get", "LocalGet i64x1 a=0 b=0")
++    node("cd_new", f"Sub i64x1 a=$cd_get b={one}")
++    node("cd_set", "LocalSet i64x1 a=0 b=$cd_new")
++    node("cd_m", f"LocalSet i64x1 a=1 b={one}")
++
++
++def rst():
++    node("cr_set", f"LocalSet i64x1 a=0 b={z}")
++    node("cr_m", f"LocalSet i64x1 a=1 b={one}")
++
++
++def greet():
++    node("cg_m", f"LocalSet i64x1 a=1 b={ci(2)}")
++
++
++on_button(binc, "inc", inc)
++on_button(bdec, "dec", dec)
++on_button(brst, "rst", rst)
++on_button(bgreet, "greet", greet)
++node("end_click", "End i64x1 a=0 b=0")
++
++
++def copy_prefix(tag, text):
++    """slot1[0..len) = text (without NUL) straight from const data seg 0. Returns len const."""
++    off, ln = str_off(text)
++    ln -= 1
++    node(f"{tag}_p0", f"LocalSet i64x1 a=2 b={z}")
++    node(f"{tag}_pb", "Block i64x1 a=0 b=0")
++    node(f"{tag}_pl", "Loop i64x1 proof=0 a=0 b=0")
++    node(f"{tag}_pi", "LocalGet i64x1 a=2 b=0")
++    node(f"{tag}_plt", f"CmpLt maskx1 a=${tag}_pi b={ci(ln)}")
++    node(f"{tag}_pdn", f"MaskNot maskx1 a=${tag}_plt b=0")
++    node(f"{tag}_pex", f"BrIf i64x1 a=${tag}_pdn b=1")
++    node(f"{tag}_psrc", f"Add i64x1 a=${tag}_pi b={ci(off)}")
++    node(f"{tag}_pc", f"ConstDataLoad u8x1 a=0 b=${tag}_psrc")
++    node(f"{tag}_pst", f"RegionStore u8x1 a=1 b=${tag}_pi c=${tag}_pc")
++    node(f"{tag}_pi2", f"Add i64x1 a=${tag}_pi b={one}")
++    node(f"{tag}_psi", f"LocalSet i64x1 a=2 b=${tag}_pi2")
++    node(f"{tag}_pbr", "Br i64x1 a=0 b=0")
++    node(f"{tag}_pe0", "End i64x1 a=0 b=0")
++    node(f"{tag}_pe1", "End i64x1 a=0 b=0")
++    return ci(ln)
++
++
++def set_label_from_slot1(tag, len_node):
++    """label.stringValue = NSString(slot1[0..len)) where slot1[len-1] == 0."""
++    node(f"{tag}_ls", "RegionLease u8x1 a=1 b=0")
++    node(f"{tag}_buf", f"FfiBuf i64x1 a=1 b=ptr_nul c={z} d={len_node}")
++    s = call(f"{tag}_ns", "msg_cstr", [cls("NSString"), sel("stringWithUTF8String:"), f"${tag}_buf"])
++    node(f"{tag}_le", "RegionEndLease u8x1 a=1 b=0")
++    msg(fresh("r"), lbl, "setStringValue:", s)
++
++
++comment("---- 7a. Label = \"Count: <n>\" ----")
++node("lm1", "LocalGet i64x1 a=1 b=0")
++node("is_m1", f"CmpEq maskx1 a=$lm1 b={one}")
++node("if_m1", "If i64x1 a=$is_m1 b=0")
++plen = copy_prefix("fc", "Count: ")
++node("fc_pos0", f"LocalSet i64x1 a=3 b={plen}")          # local 3 = write position
++node("fc_v0", "LocalGet i64x1 a=0 b=0")
++node("fc_vs", "LocalSet i64x1 a=4 b=$fc_v0")             # local 4 = |value|
++node("fc_neg", f"CmpLt maskx1 a=$fc_v0 b={z}")
++node("fc_ifn", "If i64x1 a=$fc_neg b=0")
++node("fc_minus", f"Cast u8x1 a={ci(45)} b=0")
++node("fc_stm", f"RegionStore u8x1 a=1 b={plen} c=$fc_minus")
++node("fc_abs", f"Sub i64x1 a={z} b=$fc_v0")
++node("fc_abss", "LocalSet i64x1 a=4 b=$fc_abs")
++node("fc_pos1", f"Add i64x1 a={plen} b={one}")
++node("fc_pos1s", "LocalSet i64x1 a=3 b=$fc_pos1")
++node("fc_endn", "End i64x1 a=0 b=0")
++# digits (reversed) into slot1[128..], local 5 = digit count
++node("fc_k0", f"LocalSet i64x1 a=5 b={z}")
++node("fc_db", "Block i64x1 a=0 b=0")
++node("fc_dl", "Loop i64x1 proof=0 a=0 b=0")
++node("fc_v", "LocalGet i64x1 a=4 b=0")
++node("fc_k", "LocalGet i64x1 a=5 b=0")
++node("fc_d", f"Rem i64x1 a=$fc_v b={c10}")
++node("fc_ch", f"Add i64x1 a=$fc_d b={c48}")
++node("fc_chb", "Cast u8x1 a=$fc_ch b=0")
++node("fc_at", f"Add i64x1 a=$fc_k b={ci(128)}")
++node("fc_st", "RegionStore u8x1 a=1 b=$fc_at c=$fc_chb")
++node("fc_k2", f"Add i64x1 a=$fc_k b={one}")
++node("fc_ks", "LocalSet i64x1 a=5 b=$fc_k2")
++node("fc_q", f"Div i64x1 a=$fc_v b={c10}")
++node("fc_qs", "LocalSet i64x1 a=4 b=$fc_q")
++node("fc_done", f"CmpEq maskx1 a=$fc_q b={z}")
++node("fc_dex", "BrIf i64x1 a=$fc_done b=1")
++node("fc_dbr", "Br i64x1 a=0 b=0")
++node("fc_de0", "End i64x1 a=0 b=0")
++node("fc_de1", "End i64x1 a=0 b=0")
++# copy digits forward: for j in 0..k: slot1[pos + j] = slot1[128 + k - 1 - j]
++node("fc_j0", f"LocalSet i64x1 a=6 b={z}")
++node("fc_rb", "Block i64x1 a=0 b=0")
++node("fc_rl", "Loop i64x1 proof=0 a=0 b=0")
++node("fc_j", "LocalGet i64x1 a=6 b=0")
++node("fc_kk", "LocalGet i64x1 a=5 b=0")
++node("fc_jlt", "CmpLt maskx1 a=$fc_j b=$fc_kk")
++node("fc_jdn", "MaskNot maskx1 a=$fc_jlt b=0")
++node("fc_jex", "BrIf i64x1 a=$fc_jdn b=1")
++node("fc_s1", f"Add i64x1 a=$fc_kk b={ci(127)}")
++node("fc_s2", "Sub i64x1 a=$fc_s1 b=$fc_j")
++node("fc_rc", "RegionLoad u8x1 a=1 b=$fc_s2")
++node("fc_pp", "LocalGet i64x1 a=3 b=0")
++node("fc_dst", "Add i64x1 a=$fc_pp b=$fc_j")
++node("fc_rst", "RegionStore u8x1 a=1 b=$fc_dst c=$fc_rc")
++node("fc_j2", f"Add i64x1 a=$fc_j b={one}")
++node("fc_js", "LocalSet i64x1 a=6 b=$fc_j2")
++node("fc_rbr", "Br i64x1 a=0 b=0")
++node("fc_re0", "End i64x1 a=0 b=0")
++node("fc_re1", "End i64x1 a=0 b=0")
++node("fc_pe", "LocalGet i64x1 a=3 b=0")
++node("fc_ke", "LocalGet i64x1 a=5 b=0")
++node("fc_end", "Add i64x1 a=$fc_pe b=$fc_ke")
++node("fc_nul", f"Cast u8x1 a={z} b=0")
++node("fc_stz", "RegionStore u8x1 a=1 b=$fc_end c=$fc_nul")
++node("fc_len", f"Add i64x1 a=$fc_end b={one}")
++set_label_from_slot1("fc", "$fc_len")
++node("end_m1", "End i64x1 a=0 b=0")
++
++comment("---- 7b. Label = \"Hello, <name>!\" (reads the NSTextField) ----")
++node("lm2", "LocalGet i64x1 a=1 b=0")
++node("is_m2", f"CmpEq maskx1 a=$lm2 b={ci(2)}")
++node("if_m2", "If i64x1 a=$is_m2 b=0")
++hp = copy_prefix("gr", "Hello, ")
++sv = msg("gr_sv", fld, "stringValue")
++u8 = msg("gr_u8", sv, "UTF8String")
++call("gr_n0", "strlen", [u8])
++node("gr_big", f"CmpGt maskx1 a=$gr_n0 b={c200}")
++node("gr_nsel", f"LocalSet i64x1 a=7 b=$gr_n0")
++node("gr_ifbig", "If i64x1 a=$gr_big b=0")
++node("gr_clamp", f"LocalSet i64x1 a=7 b={c200}")
++node("gr_endbig", "End i64x1 a=0 b=0")
++node("gr_n", "LocalGet i64x1 a=7 b=0")
++node("gr_dst", f"FfiBuf i64x1 a=1 b=ptr_mut c={hp} d=$gr_n")
++call("gr_cp", "memcpy", ["$gr_dst", "$gr_u8", "$gr_n"])
++node("gr_bang_at", f"Add i64x1 a={hp} b=$gr_n")
++node("gr_bang", f"Cast u8x1 a={ci(33)} b=0")
++node("gr_stb", "RegionStore u8x1 a=1 b=$gr_bang_at c=$gr_bang")
++node("gr_nul_at", f"Add i64x1 a=$gr_bang_at b={one}")
++node("gr_nul", f"Cast u8x1 a={z} b=0")
++node("gr_stn", "RegionStore u8x1 a=1 b=$gr_nul_at c=$gr_nul")
++node("gr_len", f"Add i64x1 a=$gr_nul_at b={one}")
++set_label_from_slot1("gr", "$gr_len")
++node("end_m2", "End i64x1 a=0 b=0")
++
++comment("---- 8. Drain the autorelease pool; leave the loop once the window is closed ----")
++vis = msg("vis_raw", win, "isVisible")
++node("vis", f"BitAnd i64x1 a=$vis_raw b={c255}")
++call(fresh("r"), "pool_pop", ["$pool"])
++node("closed", f"CmpEq maskx1 a=$vis b={z}")
++node("eex", "BrIf i64x1 a=$closed b=1")
++node("ebr", "Br i64x1 a=0 b=0")
++node("ee0", "End i64x1 a=0 b=0")
++node("ee1", "End i64x1 a=0 b=0")
++node("bye", f"SysExit i64x1 a={z} b=0")
++emit("output $c0")
++
++# ---------------------------------------------------------------- header
++table = b"".join(b for _, b in strings)
++hdr = []
++hdr.append("# Rul Counter — a native macOS (Cocoa/AppKit) app written in Rul.")
++hdr.append("#")
++hdr.append("#   rul build --target aarch64-macos examples/macos/counter/counter.rls -o build/counter")
++hdr.append("#   rul bundle examples/macos/counter/counter.rls --name \"Rul Counter\"   # -> build/Rul Counter.app")
++hdr.append("#")
++hdr.append("# How it works (no callbacks, no Objective-C compiler):")
++hdr.append("#   * every AppKit call is objc_msgSend through CAP_FFI, one `ffi` id per C signature;")
++hdr.append("#   * the program owns the event loop: nextEventMatchingMask:… -> sendEvent:;")
++hdr.append("#   * each NSButton's target is an NSMutableArray and its action is addObject:, so a")
++hdr.append("#     click appends the button to the array, which the loop polls and drains.")
++hdr.append("#")
++hdr.append("# Region slots: 0 = string table (leased, read-only), 1 = 256-byte text scratch buffer.")
++hdr.append("cap STDIO|FFI|DIVERGE")
++hdr.append(f"proof 1 rule=loop_bound target=0 lo=0 hi={len(table) + 1} witness=0")
++hdr.append(f"proof 2 rule=region_decl target=0 lo={len(table)} hi={len(table)} witness=u8:plain")
++hdr.append("proof 3 rule=region_decl target=1 lo=256 hi=256 witness=u8:plain")
++hdr.append("# data seg 0: " + ", ".join(t.encode("unicode_escape").decode() for t, _ in strings[:8]) + ", ...")
++hdr.append(f'data seg 0 hex "{table.hex()}"')
++hdr += ffi_lines
++
++with open(out_path, "w") as f:
++    f.write("\n".join(hdr + body) + "\n")
++print(f"wrote {out_path}: {len(body)} lines, {len(table)}-byte string table, {len(ffi_lines)} ffi imports")
+diff --git a/src/aot.rs b/src/aot.rs
+index 8a707bd..fab7db7 100644
+--- a/src/aot.rs
++++ b/src/aot.rs
+@@ -48,13 +48,33 @@ pub enum AotTarget {
+     X86_64Linux,
+     /// Linux `AArch64` (`EM_AARCH64 = 183`) with 128-bit `NEON` `v*.2d` + scalar `d` codegen.
+     AArch64Linux,
++    /// Apple Silicon macOS (`Mach-O 64`, `CPU_TYPE_ARM64`): the AArch64 code generator wrapped in
++    /// a signed `MH_EXECUTE` linked against `libSystem` via `dyld`, with a Linux->XNU syscall shim.
++    AArch64Macos,
+ }
+ 
+ impl AotTarget {
++    /// Linux ELF target matching the host CPU architecture (used by ELF-only APIs).
++    #[must_use]
++    pub const fn host_elf() -> Self {
++        #[cfg(target_arch = "aarch64")]
++        {
++            Self::AArch64Linux
++        }
++        #[cfg(not(target_arch = "aarch64"))]
++        {
++            Self::X86_64Linux
++        }
++    }
++
+     /// Returns the native AOT target matching the host compilation architecture.
+     #[must_use]
+     pub const fn host() -> Self {
+-        #[cfg(target_arch = "aarch64")]
++        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
++        {
++            Self::AArch64Macos
++        }
++        #[cfg(all(target_arch = "aarch64", not(target_os = "macos")))]
+         {
+             Self::AArch64Linux
+         }
+@@ -71,11 +91,20 @@ impl AotTarget {
+     pub fn parse(raw: &str) -> Result<Self, String> {
+         if raw.eq_ignore_ascii_case("x86_64") || raw.eq_ignore_ascii_case("amd64") {
+             Ok(Self::X86_64Linux)
+-        } else if raw.eq_ignore_ascii_case("aarch64") || raw.eq_ignore_ascii_case("arm64") {
++        } else if raw.eq_ignore_ascii_case("aarch64")
++            || raw.eq_ignore_ascii_case("arm64")
++            || raw.eq_ignore_ascii_case("aarch64-linux")
++        {
+             Ok(Self::AArch64Linux)
++        } else if raw.eq_ignore_ascii_case("aarch64-macos")
++            || raw.eq_ignore_ascii_case("arm64-macos")
++            || raw.eq_ignore_ascii_case("macos")
++            || raw.eq_ignore_ascii_case("aarch64-apple-darwin")
++        {
++            Ok(Self::AArch64Macos)
+         } else {
+             Err(format!(
+-                "unknown target `{raw}` (expected `x86_64`/`amd64` or `aarch64`/`arm64`)"
++                "unknown target `{raw}` (expected `x86_64`/`amd64`, `aarch64`/`arm64`, or `aarch64-macos`/`macos`)"
+             ))
+         }
+     }
+@@ -86,6 +115,7 @@ impl AotTarget {
+         match self {
+             Self::X86_64Linux => "x86_64",
+             Self::AArch64Linux => "aarch64",
++            Self::AArch64Macos => "aarch64-macos",
+         }
+     }
+ 
+@@ -94,9 +124,15 @@ impl AotTarget {
+     pub const fn elf_machine(self) -> u16 {
+         match self {
+             Self::X86_64Linux => 0x3E,
+-            Self::AArch64Linux => 0xB7,
++            Self::AArch64Linux | Self::AArch64Macos => 0xB7,
+         }
+     }
++
++    /// Returns `true` for targets that emit `Mach-O` instead of `ELF64`.
++    #[must_use]
++    pub const fn is_macho(self) -> bool {
++        matches!(self, Self::AArch64Macos)
++    }
+ }
+ 
+ impl fmt::Display for AotTarget {
+@@ -349,6 +385,9 @@ pub fn compile_to_elf64_bytes_for_target(
+         AotTarget::AArch64Linux => {
+             crate::aot_aarch64::compile_aarch64_to_elf64_bytes(program, &summary, verify_ns, t_cg)
+         }
++        AotTarget::AArch64Macos => {
++            crate::aot_aarch64::compile_aarch64_to_macho_bytes(program, &summary, verify_ns, t_cg)
++        }
+     }
+ }
+ 
+@@ -535,7 +574,7 @@ pub fn generate_c_header(program: &RulProgram) -> Result<String, AotError> {
+ pub fn compile_shared_lib_elf64_bytes(
+     program: &RulProgram,
+ ) -> Result<(Vec<u8>, AotCompileReport), AotError> {
+-    compile_shared_lib_elf64_bytes_for_target(program, AotTarget::host())
++    compile_shared_lib_elf64_bytes_for_target(program, AotTarget::host_elf())
+ }
+ 
+ /// Compiles a verified shared-library [`RulProgram`] (`Section 5d RLFX` v1) into an in-memory
+@@ -568,6 +607,9 @@ pub fn compile_shared_lib_elf64_bytes_for_target(
+         AotTarget::AArch64Linux => crate::aot_aarch64::compile_shared_lib_aarch64_elf64_bytes(
+             program, &summary, verify_ns, t_cg,
+         ),
++        AotTarget::AArch64Macos => Err(AotError::UnsupportedGraph(
++            "aarch64-macos: `--shared` (.dylib) output is not yet supported",
++        )),
+     }
+ }
+ 
+@@ -20344,7 +20386,7 @@ fn emit_sc_ffi_call(
+ /// # Errors
+ /// Returns [`AotError`] if `ffi_meta` exceeds ELF64 encoding limits.
+ pub(crate) fn compile_ffi_bridge_worker_elf64(ffi_meta: &FfiMetadata) -> Result<Vec<u8>, AotError> {
+-    compile_ffi_bridge_worker_elf64_for_target(ffi_meta, AotTarget::host())
++    compile_ffi_bridge_worker_elf64_for_target(ffi_meta, AotTarget::host_elf())
+ }
+ 
+ /// Compiles an out-of-process dynamic `ELF64` FFI bridge worker for `target`.
+@@ -20360,6 +20402,9 @@ pub(crate) fn compile_ffi_bridge_worker_elf64_for_target(
+         AotTarget::AArch64Linux => {
+             crate::aot_aarch64::compile_aarch64_ffi_bridge_worker_elf64(ffi_meta)
+         }
++        AotTarget::AArch64Macos => Err(AotError::UnsupportedGraph(
++            "aarch64-macos: the Tier 0 out-of-process FFI bridge worker is Linux-only (use `rul build`)",
++        )),
+     }
+ }
+ 
+diff --git a/src/aot_aarch64.rs b/src/aot_aarch64.rs
+index 96c0839..afa6977 100644
+--- a/src/aot_aarch64.rs
++++ b/src/aot_aarch64.rs
+@@ -231,6 +231,10 @@ const CC_LE: u8 = 0xD; // signed <=
+ struct Arm64Asm {
+     code: Vec<u8>,
+     shared_lib_trap: bool,
++    /// `AArch64Macos`: every `svc0()` becomes a call into the Linux->XNU syscall shim.
++    macos: bool,
++    /// `BL` placeholder positions targeting the macOS syscall shim.
++    macos_shim_calls: Vec<usize>,
+ }
+ 
+ impl Arm64Asm {
+@@ -238,6 +242,8 @@ impl Arm64Asm {
+         Self {
+             code: Vec::with_capacity(cap),
+             shared_lib_trap: false,
++            macos: false,
++            macos_shim_calls: Vec::new(),
+         }
+     }
+ 
+@@ -261,9 +267,25 @@ impl Arm64Asm {
+         self.emit(0xD65F_03C0);
+     }
+ 
++    /// Emits a Linux `svc #0` (`x8` = Linux syscall number). On `AArch64Macos` this instead emits
++    /// `stp x29, x30, [sp, #-16]! ; bl __rul_xnu_shim ; ldp x29, x30, [sp], #16`, preserving every
++    /// register except `x0` exactly like the Linux kernel ABI.
+     #[inline]
+     fn svc0(&mut self) {
+-        self.emit(0xD400_0001);
++        if self.macos {
++            self.stp_pre(X29_FP, X30_LR, SP, -16);
++            let p = self.bl_placeholder();
++            self.macos_shim_calls.push(p);
++            self.ldp_post(X29_FP, X30_LR, SP, 16);
++        } else {
++            self.emit(0xD400_0001);
++        }
++    }
++
++    /// Raw XNU `svc #0x80` (`x16` = BSD syscall number, carry flag set on error).
++    #[inline]
++    fn svc_xnu(&mut self) {
++        self.emit(0xD400_1001);
+     }
+ 
+     #[inline]
+@@ -1752,6 +1774,10 @@ impl Arm64Asm {
+         if self.shared_lib_trap {
+             self.ldr_x_uoff(X16, X28_META, SC_LANDING_IP_OFF as u32);
+             self.br(X16);
++        } else if self.macos {
++            // Exactly 3 instructions like the Linux form (callers skip it with `b.cond +4`).
++            self.movz(X16, XNU_SYS_EXIT, 0);
++            self.svc_xnu();
+         } else {
+             self.movz(X8, SYS_EXIT_GROUP as u16, 0);
+             self.svc0();
+@@ -2267,6 +2293,292 @@ fn emit_neon_exp_subroutine(asm: &mut Arm64Asm) -> usize {
+     adrp_pos
+ }
+ 
++// =========================================================================
++// AArch64 macOS (`Mach-O`) Linux->XNU Syscall Shim & `LC_MAIN` Entry Adapter
++// =========================================================================
++
++/// XNU BSD syscall numbers (`<sys/syscall.h>`), invoked via `svc #0x80` with the number in `x16`.
++const XNU_SYS_EXIT: u16 = 1;
++const XNU_SYS_READ: u16 = 3;
++const XNU_SYS_WRITE: u16 = 4;
++const XNU_SYS_CLOSE: u16 = 6;
++const XNU_SYS_MUNMAP: u16 = 73;
++const XNU_SYS_MPROTECT: u16 = 74;
++const XNU_SYS_FCNTL: u16 = 92;
++const XNU_SYS_MMAP: u16 = 197;
++const XNU_SYS_FSTAT64: u16 = 339;
++const XNU_SYS_OPENAT: u16 = 463;
++const XNU_SYS_FSTATAT64: u16 = 470;
++
++/// Emits the `LC_MAIN` entry adapter: dyld calls `main(argc = x0, argv = x1)`; rebuild the Linux
++/// `_start` stack image (`[sp] = argc`, `[sp + 8 + 8i] = argv[i]`, `NULL`) the shared AArch64
++/// prologues read, keeping `sp` 16-byte aligned.
++fn emit_a64_macos_entry_adapter(asm: &mut Arm64Asm) -> Result<(), AotError> {
++    asm.add_imm(X9, X0, 3);
++    asm.lsr_imm(X9, X9, 1);
++    asm.lsl_imm(X9, X9, 4); // bytes = ((argc + 3) / 2) * 16 >= (argc + 2) * 8
++    asm.mov_from_sp(X10);
++    asm.sub_x(X10, X10, X9);
++    asm.and_neg16(X10, X10);
++    asm.mov_to_sp(X10);
++    asm.str_x_uoff(X0, SP, 0);
++    asm.add_imm(X11, X10, 8); // &frame[1]
++    asm.movz(X12, 0, 0);
++    let loop_pos = asm.pos();
++    asm.cmp_x(X12, X0);
++    asm.b_cond_insns(CC_HS, 5);
++    asm.ldr_x_reg_lsl3(X13, X1, X12);
++    asm.str_x_reg_lsl3(X13, X11, X12);
++    asm.add_imm(X12, X12, 1);
++    asm.b_to(loop_pos)?;
++    asm.str_x_reg_lsl3(XZR, X11, X12); // argv[argc] = NULL
++    Ok(())
++}
++
++/// Emits the shared `__rul_xnu_shim` subroutine and returns its offset.
++///
++/// Contract (called via `bl` from [`Arm64Asm::svc0`]): `x8` = Linux `asm-generic` syscall number,
++/// `x0..=x5` = Linux arguments. Returns the Linux-convention result in `x0` (`-errno` on failure)
++/// and preserves every other general-purpose and SIMD register.
++///
++/// Translated: `read`, `write`, `close`, `openat` (flags + `AT_FDCWD`), `exit`/`exit_group`,
++/// `mmap` (flags), `munmap`, `mprotect`, `mremap` (emulated `mmap`+copy+`munmap`), `fcntl`
++/// (`F_DUPFD_CLOEXEC`), `fstat`/`newfstatat` (`struct stat64` -> Linux AArch64 layout,
++/// `AT_EMPTY_PATH`), and `clock_gettime` (through libSystem's `clock_gettime` GOT slot
++/// `clock_got_id`). Every other syscall returns `-ENOSYS` (`-38`).
++fn emit_a64_macos_syscall_shim(
++    asm: &mut Arm64Asm,
++    clock_got_id: u16,
++    got_patches: &mut Vec<(usize, u16)>,
++) -> Result<usize, AotError> {
++    while (asm.pos() & 15) != 0 {
++        asm.nop();
++    }
++    let shim_off = asm.pos();
++    // Save scratch state (7 pairs = 112 bytes, keeps 16-byte alignment).
++    let saved: [(u8, u8); 7] = [
++        (X16, X17),
++        (X1, X2),
++        (X3, X4),
++        (X5, X9),
++        (X10, X11),
++        (X12, X13),
++        (X14, X15),
++    ];
++    for &(a, b) in &saved {
++        asm.stp_pre(a, b, SP, -16);
++    }
++
++    let mut to_svc: Vec<(usize, bool)> = Vec::new();
++    let mut to_restore: Vec<(usize, bool)> = Vec::new();
++    let mut handlers: Vec<(u16, usize)> = Vec::new(); // (linux nr, b.eq placeholder)
++
++    // Simple 1:1 renumbering.
++    let simple: [(u64, u16); 8] = [
++        (SYS_READ, XNU_SYS_READ),
++        (SYS_WRITE, XNU_SYS_WRITE),
++        (SYS_CLOSE, XNU_SYS_CLOSE),
++        (SYS_EXIT, XNU_SYS_EXIT),
++        (SYS_EXIT_GROUP, XNU_SYS_EXIT),
++        (SYS_MUNMAP, XNU_SYS_MUNMAP),
++        (SYS_MPROTECT, XNU_SYS_MPROTECT),
++        (SYS_FCNTL, XNU_SYS_FCNTL),
++    ];
++    for &(lin, xnu) in &simple {
++        asm.cmp_imm(X8, lin as u16);
++        asm.b_cond_insns(CC_NE, 3);
++        asm.movz(X16, xnu, 0);
++        to_svc.push((asm.b_placeholder(), false));
++    }
++    for lin in [
++        SYS_OPENAT,
++        SYS_MMAP,
++        SYS_MREMAP,
++        SYS_FSTAT,
++        SYS_NEWFSTATAT,
++        SYS_CLOCK_GETTIME,
++    ] {
++        asm.cmp_imm(X8, lin as u16);
++        handlers.push((lin as u16, asm.b_cond_placeholder(CC_EQ)));
++    }
++    // Default: -ENOSYS (Linux 38).
++    asm.movn(X0, 37, 0);
++    to_restore.push((asm.b_placeholder(), false));
++
++    let handler_pos = |asm: &mut Arm64Asm, nr: u64| -> Result<(), AotError> {
++        let here = asm.pos();
++        for &(n, p) in &handlers {
++            if u64::from(n) == nr {
++                asm.patch_b_cond(p, here)?;
++            }
++        }
++        Ok(())
++    };
++
++    // ---- openat ----
++    handler_pos(asm, SYS_OPENAT)?;
++    asm.cmn_imm(X0, 100);
++    asm.b_cond_insns(CC_NE, 2);
++    asm.movn(X0, 1, 0); // AT_FDCWD: Linux -100 -> XNU -2
++    asm.and_low_bits(X17, X2, 2); // O_ACCMODE
++    // (Linux AArch64 bit, XNU bit): CREAT, EXCL, NOCTTY, TRUNC, APPEND, NONBLOCK, DIRECTORY, NOFOLLOW, CLOEXEC
++    for &(lb, mb) in &[(6u8, 9u8), (7, 11), (8, 17), (9, 10), (10, 3), (11, 2), (14, 20), (15, 8), (19, 24)] {
++        asm.tst_bit(X2, lb);
++        asm.b_cond_insns(CC_EQ, 2);
++        asm.orr_x_imm_bit(X17, X17, mb);
++    }
++    asm.mov_x(X2, X17);
++    asm.movz(X16, XNU_SYS_OPENAT, 0);
++    to_svc.push((asm.b_placeholder(), false));
++
++    // ---- mmap ----
++    handler_pos(asm, SYS_MMAP)?;
++    asm.and_low_bits(X17, X3, 2); // MAP_SHARED | MAP_PRIVATE
++    asm.tst_bit(X3, 4);
++    asm.b_cond_insns(CC_EQ, 2);
++    asm.orr_x_imm_bit(X17, X17, 4); // MAP_FIXED 0x10
++    asm.tst_bit(X3, 5);
++    asm.b_cond_insns(CC_EQ, 2);
++    asm.orr_x_imm_bit(X17, X17, 12); // MAP_ANONYMOUS 0x20 -> MAP_ANON 0x1000
++    asm.mov_x(X3, X17);
++    asm.movz(X16, XNU_SYS_MMAP, 0);
++    to_svc.push((asm.b_placeholder(), false));
++
++    // ---- mremap(old, old_size, new_size, MREMAP_MAYMOVE) emulation ----
++    handler_pos(asm, SYS_MREMAP)?;
++    asm.mov_x(X9, X0);
++    asm.mov_x(X10, X1);
++    asm.mov_x(X11, X2);
++    asm.movz(X0, 0, 0);
++    asm.mov_x(X1, X11);
++    asm.movz(X2, 3, 0);
++    asm.movz(X3, 0x1002, 0); // MAP_PRIVATE | MAP_ANON
++    asm.movn(X4, 0, 0);
++    asm.movz(X5, 0, 0);
++    asm.movz(X16, XNU_SYS_MMAP, 0);
++    asm.svc_xnu();
++    asm.b_cond_insns(CC_LO, 3); // carry clear -> success
++    asm.movn(X0, 11, 0); // -ENOMEM
++    to_restore.push((asm.b_placeholder(), false));
++    asm.mov_x(X12, X0);
++    asm.cmp_x(X10, X11);
++    asm.csel_x(X13, X10, X11, CC_LO); // n = min(old, new)
++    asm.movz(X14, 0, 0);
++    let copy_loop = asm.pos();
++    asm.cmp_x(X14, X13);
++    let copy_done = asm.b_cond_placeholder(CC_HS);
++    asm.ldr_x_reg(X15, X9, X14);
++    asm.add_x(X17, X12, X14);
++    asm.str_x_uoff(X15, X17, 0);
++    asm.add_imm(X14, X14, 8);
++    asm.b_to(copy_loop)?;
++    let copy_done_pos = asm.pos();
++    asm.patch_b_cond(copy_done, copy_done_pos)?;
++    asm.mov_x(X0, X9);
++    asm.mov_x(X1, X10);
++    asm.movz(X16, XNU_SYS_MUNMAP, 0);
++    asm.svc_xnu();
++    asm.mov_x(X0, X12);
++    to_restore.push((asm.b_placeholder(), false));
++
++    // ---- fstat(fd, buf) / newfstatat(dirfd, path, buf, flags) -> struct stat64 ----
++    handler_pos(asm, SYS_FSTAT)?;
++    let fstat_entry = asm.pos();
++    asm.mov_x(X13, X1);
++    asm.movz(X16, XNU_SYS_FSTAT64, 0);
++    let to_stat_common = asm.b_placeholder();
++
++    handler_pos(asm, SYS_NEWFSTATAT)?;
++    asm.tst_bit(X3, 12); // AT_EMPTY_PATH -> fstat64(fd, buf)
++    asm.b_cond_insns(CC_EQ, 3);
++    asm.mov_x(X1, X2);
++    asm.b_to(fstat_entry)?;
++    asm.cmn_imm(X0, 100);
++    asm.b_cond_insns(CC_NE, 2);
++    asm.movn(X0, 1, 0);
++    asm.movz(X17, 0, 0);
++    asm.tst_bit(X3, 8); // AT_SYMLINK_NOFOLLOW 0x100 -> 0x20
++    asm.b_cond_insns(CC_EQ, 2);
++    asm.orr_x_imm_bit(X17, X17, 5);
++    asm.mov_x(X3, X17);
++    asm.mov_x(X13, X2);
++    asm.movz(X16, XNU_SYS_FSTATAT64, 0);
++
++    let stat_common = asm.pos();
++    asm.patch_b(to_stat_common, stat_common)?;
++    asm.svc_xnu();
++    asm.b_cond_insns(CC_LO, 3);
++    asm.neg_x(X0, X0);
++    to_restore.push((asm.b_placeholder(), false));
++    // Read XNU `struct stat64` fields, then rewrite as Linux AArch64 `struct stat`.
++    asm.ldrsw_uoff(X9, X13, 0); // st_dev (i32)
++    asm.ldrh_uoff(X10, X13, 4); // st_mode
++    asm.ldrh_uoff(X11, X13, 6); // st_nlink
++    asm.ldr_x_uoff(X12, X13, 8); // st_ino
++    asm.ldr_w_uoff(X14, X13, 16); // st_uid
++    asm.ldr_w_uoff(X15, X13, 20); // st_gid
++    asm.ldr_x_uoff(X16, X13, 48); // st_mtimespec.tv_sec
++    asm.ldr_x_uoff(X4, X13, 56); // st_mtimespec.tv_nsec
++    asm.ldr_x_uoff(X17, X13, 96); // st_size
++    asm.str_x_uoff(X9, X13, 0);
++    asm.str_x_uoff(X12, X13, 8);
++    asm.str_w_uoff(X10, X13, 16);
++    asm.str_w_uoff(X11, X13, 20);
++    asm.str_w_uoff(X14, X13, 24);
++    asm.str_w_uoff(X15, X13, 28);
++    asm.str_x_uoff(X17, X13, 48);
++    asm.str_x_uoff(X16, X13, 88);
++    asm.str_x_uoff(X4, X13, 96);
++    asm.movz(X0, 0, 0);
++    to_restore.push((asm.b_placeholder(), false));
++
++    // ---- clock_gettime(clk, ts) via libSystem (full caller-saved spill) ----
++    handler_pos(asm, SYS_CLOCK_GETTIME)?;
++    asm.stp_pre(X30_LR, X8, SP, -16);
++    asm.stp_pre(6, 7, SP, -16);
++    for q in (0..32u8).step_by(2) {
++        asm.stp_q_pre(q, q + 1, SP, -32);
++    }
++    asm.cmp_imm(X0, 1);
++    asm.b_cond_insns(CC_NE, 2);
++    asm.movz(X0, 6, 0); // CLOCK_MONOTONIC: Linux 1 -> XNU 6
++    let adrp_pos = asm.adrp_add_placeholder(X16);
++    got_patches.push((adrp_pos, clock_got_id));
++    asm.ldr_x_uoff(X16, X16, 0);
++    asm.blr(X16);
++    for q in (0..32u8).step_by(2).rev() {
++        asm.ldp_q_post(q, q + 1, SP, 32);
++    }
++    asm.ldp_post(6, 7, SP, 16);
++    asm.ldp_post(X30_LR, X8, SP, 16);
++    asm.cmp_imm(X0, 0);
++    asm.b_cond_insns(CC_EQ, 2);
++    asm.movn(X0, 21, 0); // -EINVAL
++    to_restore.push((asm.b_placeholder(), false));
++
++    // ---- do_svc: generic XNU invoke with fcntl command fix-up ----
++    let do_svc = asm.pos();
++    a64_patch_branch_list(asm, &to_svc, do_svc)?;
++    asm.cmp_imm(X16, XNU_SYS_FCNTL);
++    asm.b_cond_insns(CC_NE, 5);
++    asm.movz(X17, 1030, 0);
++    asm.cmp_x(X1, X17);
++    asm.b_cond_insns(CC_NE, 2);
++    asm.movz(X1, 67, 0); // F_DUPFD_CLOEXEC
++    asm.svc_xnu();
++    asm.b_cond_insns(CC_LO, 2);
++    asm.neg_x(X0, X0);
++
++    // ---- restore ----
++    let restore = asm.pos();
++    a64_patch_branch_list(asm, &to_restore, restore)?;
++    for &(a, b) in saved.iter().rev() {
++        asm.ldp_post(a, b, SP, 16);
++    }
++    asm.ret();
++    Ok(shim_off)
++}
++
+ // =========================================================================
+ // Top-Level AArch64 Entry Point
+ // =========================================================================
+@@ -2278,9 +2590,178 @@ pub(crate) fn compile_aarch64_to_elf64_bytes(
+     t_cg: Instant,
+ ) -> Result<(Vec<u8>, AotCompileReport), AotError> {
+     if program.uses_structured_control_or_locals() {
+-        return compile_aarch64_structured(program, summary, verify_ns, t_cg, None);
++        return compile_aarch64_structured(program, summary, verify_ns, t_cg, None, false);
++    }
++    compile_aarch64_columnar(program, verify_ns, t_cg, false)
++}
++
++/// Compiles a verified program into a signed Apple Silicon `Mach-O` `MH_EXECUTE` image
++/// (`AotTarget::AArch64Macos`), reusing the AArch64 code generator with the XNU syscall shim.
++pub(crate) fn compile_aarch64_to_macho_bytes(
++    program: &RulProgram,
++    summary: &VerifiedSummary,
++    verify_ns: u64,
++    t_cg: Instant,
++) -> Result<(Vec<u8>, AotCompileReport), AotError> {
++    if program.uses_structured_control_or_locals() {
++        return compile_aarch64_structured(program, summary, verify_ns, t_cg, None, true);
++    }
++    compile_aarch64_columnar(program, verify_ns, t_cg, true)
++}
++
++/// Rejects opcodes whose Linux kernel primitives (`epoll`, `eventfd`, `futex` channels,
++/// `clone` tasks, BSD sockets) are not yet lowered for `AArch64Macos`.
++fn a64_macos_check_supported(program: &RulProgram) -> Result<(), AotError> {
++    for n in &program.nodes {
++        let op = n.opcode as u8;
++        if (0x79..=0x8E).contains(&op) || op == 0x90 {
++            return Err(AotError::UnsupportedGraph(
++                "aarch64-macos: sockets, epoll, eventfd, channels and tasks are not yet supported on macOS (use FFI to libSystem/Foundation instead)",
++            ));
++        }
++    }
++    Ok(())
++}
++
++/// Collects `(dylib install names, GOT imports)` for a macOS image: libSystem is ordinal 1, user
++/// `RLFF` imports occupy GOT slots `0..N`, and the shim's hidden `clock_gettime` is slot `N`.
++fn a64_macos_link_tables(ffi_meta: &FfiMetadata) -> (Vec<String>, Vec<(usize, String)>) {
++    let mut dylibs = vec![crate::macho::MACHO_LIBSYSTEM.to_owned()];
++    let mut lib_map: Vec<usize> = Vec::with_capacity(ffi_meta.libs.len());
++    for lib in &ffi_meta.libs {
++        if lib == A64_CALLBACK_LIB {
++            lib_map.push(usize::MAX);
++            continue;
++        }
++        let name = crate::macho::macos_install_name(lib);
++        let idx = if let Some(i) = dylibs.iter().position(|d| *d == name) {
++            i
++        } else {
++            dylibs.push(name);
++            dylibs.len() - 1
++        };
++        lib_map.push(idx);
++    }
++    let mut imports: Vec<(usize, String)> = ffi_meta
++        .imports
++        .iter()
++        .map(|imp| match lib_map.get(usize::from(imp.lib_idx)).copied() {
++            // Callback pseudo-imports occupy an unbound GOT slot (keeps `ffi_id == got_id`).
++            Some(usize::MAX) => (0, String::new()),
++            other => (other.unwrap_or(0), imp.sym.clone()),
++        })
++        .collect();
++    // Hidden unbound slot holding the main thread's `x28` metadata base for callback thunks.
++    imports.push((0, String::new()));
++    imports.push((0, "clock_gettime".to_owned()));
++    (dylibs, imports)
++}
++
++/// Library name marking an `ffi` declaration (`sym="func<N>"`) as a C-ABI callback thunk for `Func` N.
++pub(crate) const A64_CALLBACK_LIB: &str = "rulcb";
++/// Tag bit on `func_addr_patches` targets selecting a callback thunk instead of the raw `Func`.
++const A64_CB_TAG: usize = 1 << 40;
++
++/// Returns `Some(func_id)` if `imp` is a `lib="rulcb" sym="func<N>"` callback pseudo-import.
++fn a64_callback_func_id(ffi_meta: &FfiMetadata, imp: &FfiImport) -> Option<usize> {
++    let lib = ffi_meta.libs.get(usize::from(imp.lib_idx))?;
++    if lib != A64_CALLBACK_LIB {
++        return None;
+     }
+-    compile_aarch64_columnar(program, verify_ns, t_cg)
++    imp.sym.strip_prefix("func")?.parse::<usize>().ok()
++}
++
++/// Emits one AAPCS64 C-ABI thunk per callback `Func`: preserves callee-saved state, reloads
++/// `x28` from the hidden GOT context slot, resets `x27`, forwards `x0..x3`, returns `x0`.
++fn a64_macos_emit_callback_thunks(
++    asm: &mut Arm64Asm,
++    cb_funcs: &[usize],
++    ctx_got_id: u16,
++    got_patches: &mut Vec<(usize, u16)>,
++    call_patches: &mut Vec<(usize, usize)>,
++) -> Vec<(usize, usize)> {
++    let mut offs = Vec::new();
++    for &fid in cb_funcs {
++        let off = asm.pos();
++        asm.stp_pre(X19, X20, SP, -16);
++        asm.stp_pre(X21, X22, SP, -16);
++        asm.stp_pre(X23, X24, SP, -16);
++        asm.stp_pre(X25, X26, SP, -16);
++        asm.stp_pre(X27_BUDGET, X28_META, SP, -16);
++        asm.stp_pre(X29_FP, X30_LR, SP, -16);
++        asm.stp_q_pre(8, 9, SP, -32);
++        asm.stp_q_pre(10, 11, SP, -32);
++        asm.stp_q_pre(12, 13, SP, -32);
++        asm.stp_q_pre(14, 15, SP, -32);
++        let p = asm.adrp_add_placeholder(X16);
++        got_patches.push((p, ctx_got_id));
++        asm.ldr_x_uoff(X28_META, X16, 0);
++        let init_budget = (u64::from(MAX_CALL_DEPTH) << 22) | u64::from(MAX_STACK_UNITS);
++        asm.mov_imm64(X27_BUDGET, init_budget);
++        let bl = asm.bl_placeholder();
++        call_patches.push((bl, fid));
++        asm.ldp_q_post(14, 15, SP, 32);
++        asm.ldp_q_post(12, 13, SP, 32);
++        asm.ldp_q_post(10, 11, SP, 32);
++        asm.ldp_q_post(8, 9, SP, 32);
++        asm.ldp_post(X29_FP, X30_LR, SP, 16);
++        asm.ldp_post(X27_BUDGET, X28_META, SP, 16);
++        asm.ldp_post(X25, X26, SP, 16);
++        asm.ldp_post(X23, X24, SP, 16);
++        asm.ldp_post(X21, X22, SP, 16);
++        asm.ldp_post(X19, X20, SP, 16);
++        asm.ret();
++        offs.push((fid, off));
++    }
++    offs
++}
++
++/// Emits the syscall shim (if referenced), patches every `svc0()` call site, and returns the
++/// `(adrp_pos, got_id)` list for the shim's own GOT loads.
++fn a64_macos_emit_shim(asm: &mut Arm64Asm, clock_got_id: u16) -> Result<Vec<(usize, u16)>, AotError> {
++    let mut got = Vec::new();
++    if asm.macos_shim_calls.is_empty() {
++        return Ok(got);
++    }
++    let shim_off = emit_a64_macos_syscall_shim(asm, clock_got_id, &mut got)?;
++    let calls = std::mem::take(&mut asm.macos_shim_calls);
++    for p in calls {
++        asm.patch_b(p, shim_off)?;
++    }
++    Ok(got)
++}
++
++/// Patches GOT `ADRP+ADD` loads and writes the final signed Mach-O container around `image`
++/// (`image[..code_offset]` reserved, `image.len()` = end of `__TEXT`).
++fn a64_macos_finalize(
++    image: &mut Vec<u8>,
++    code_offset: usize,
++    dylibs: &[String],
++    imports: &[(usize, String)],
++    got_patches: &[(usize, u16)],
++) -> Result<(), AotError> {
++    use crate::macho::{finalize_macho_executable, macho_data_offset, MachoExecSpec, MACHO_BASE_VADDR};
++    let got_vaddr = MACHO_BASE_VADDR + macho_data_offset(image.len()) as u64;
++    for &(adrp_pos, id) in got_patches {
++        let file_pos = code_offset.saturating_add(adrp_pos);
++        patch_adrp_add_vaddr(
++            image,
++            file_pos,
++            MACHO_BASE_VADDR + file_pos as u64,
++            got_vaddr + u64::from(id) * 8,
++        )?;
++    }
++    finalize_macho_executable(
++        image,
++        &MachoExecSpec {
++            code_offset,
++            entry_off: code_offset,
++            dylibs,
++            imports,
++            ident: "rul.app",
++        },
++    )
++    .map_err(AotError::UnsupportedGraph)
+ }
+ 
+ pub(crate) fn compile_shared_lib_aarch64_elf64_bytes(
+@@ -2292,7 +2773,7 @@ pub(crate) fn compile_shared_lib_aarch64_elf64_bytes(
+     let export_meta = program
+         .decode_export_meta()
+         .map_err(|_e| AotError::UnsupportedGraph("invalid Section 5d export_meta"))?;
+-    compile_aarch64_structured(program, summary, verify_ns, t_cg, Some(&export_meta))
++    compile_aarch64_structured(program, summary, verify_ns, t_cg, Some(&export_meta), false)
+ }
+ 
+ // =========================================================================
+@@ -2368,6 +2849,7 @@ fn compile_aarch64_columnar(
+     program: &RulProgram,
+     verify_ns: u64,
+     t_cg: Instant,
++    macos: bool,
+ ) -> Result<(Vec<u8>, AotCompileReport), AotError> {
+     let ColumnarAnalysis {
+         live,
+@@ -2400,13 +2882,30 @@ fn compile_aarch64_columnar(
+         .enumerate()
+         .any(|(idx, f)| live.get(idx).copied().unwrap_or(false) && f.opcode == Opcode::Exp);
+     let has_rodata = has_live_ln || has_live_exp;
+-    let code_offset = if has_rodata {
++    let macos_link = if macos {
++        Some(a64_macos_link_tables(&FfiMetadata::default()))
++    } else {
++        None
++    };
++    let code_offset = if let Some((ref dylibs, _)) = macos_link {
++        crate::macho::macho_code_offset(dylibs)
++    } else if has_rodata {
+         ELF_EHDR_SIZE + 2 * ELF_PHDR_SIZE
+     } else {
+         ELF_CODE_OFFSET
+     };
++    // Base virtual address such that `vaddr = image_base + file_offset`.
++    let image_base = if macos {
++        crate::macho::MACHO_BASE_VADDR
++    } else {
++        ELF_BASE_VADDR
++    };
+ 
+     let mut asm = Arm64Asm::with_capacity(1024 + node_count.saturating_mul(24));
++    asm.macos = macos;
++    if macos {
++        emit_a64_macos_entry_adapter(&mut asm)?;
++    }
+     let mut ln_call_patches: Vec<usize> = Vec::new();
+     let mut exp_call_patches: Vec<usize> = Vec::new();
+ 
+@@ -3335,6 +3834,11 @@ fn compile_aarch64_columnar(
+         }
+     }
+ 
++    let mut macos_got_patches: Vec<(usize, u16)> = Vec::new();
++    if macos {
++        macos_got_patches = a64_macos_emit_shim(&mut asm, 0)?;
++    }
++
+     let machine_code_bytes = asm.code.len();
+     let mut elf =
+         Vec::with_capacity(code_offset + machine_code_bytes + if has_rodata { 4672 } else { 0 });
+@@ -3342,19 +3846,26 @@ fn compile_aarch64_columnar(
+     elf.extend_from_slice(&asm.code);
+ 
+     let rodata_segment = if has_rodata {
+-        let text_vaddr_end = ELF_BASE_VADDR.saturating_add(elf.len() as u64);
+-        let rodata_file_offset =
++        let text_vaddr_end = image_base.saturating_add(elf.len() as u64);
++        let rodata_file_offset = if macos {
++            (elf.len() + 15) & !15
++        } else {
+             usize::try_from(align_up_4096(elf.len() as u64)).map_err(|_e| {
+                 AotError::UnsupportedGraph("AArch64 rodata offset exceeds address space")
+-            })?;
+-        let rodata_vaddr = a64_next_seg_vaddr(text_vaddr_end, rodata_file_offset as u64);
++            })?
++        };
++        let rodata_vaddr = if macos {
++            image_base.saturating_add(rodata_file_offset as u64)
++        } else {
++            a64_next_seg_vaddr(text_vaddr_end, rodata_file_offset as u64)
++        };
+         elf.resize(rodata_file_offset, 0);
+         let mut rodata = Vec::with_capacity(600);
+         let math_rel = append_math_const_table(&mut rodata);
+         let math_vaddr = rodata_vaddr.saturating_add(math_rel as u64);
+         for p in math_adrp_patches {
+             let adrp_file_pos = code_offset.saturating_add(p);
+-            let pc_vaddr = ELF_BASE_VADDR.saturating_add(adrp_file_pos as u64);
++            let pc_vaddr = image_base.saturating_add(adrp_file_pos as u64);
+             patch_adrp_add_vaddr(&mut elf, adrp_file_pos, pc_vaddr, math_vaddr)?;
+         }
+         elf.extend_from_slice(&rodata);
+@@ -3363,15 +3874,24 @@ fn compile_aarch64_columnar(
+         None
+     };
+ 
+-    let mut hdr = Vec::with_capacity(code_offset);
+-    write_aarch64_elf64_headers(&mut hdr, code_offset, machine_code_bytes, rodata_segment);
+-    if let Some(dst) = elf.get_mut(..code_offset) {
+-        dst.copy_from_slice(&hdr);
++    if let Some((ref dylibs, ref imports)) = macos_link {
++        let _ = rodata_segment;
++        a64_macos_finalize(&mut elf, code_offset, dylibs, imports, &macos_got_patches)?;
++    } else {
++        let mut hdr = Vec::with_capacity(code_offset);
++        write_aarch64_elf64_headers(&mut hdr, code_offset, machine_code_bytes, rodata_segment);
++        if let Some(dst) = elf.get_mut(..code_offset) {
++            dst.copy_from_slice(&hdr);
++        }
+     }
+ 
+     let codegen_ns = u64::try_from(t_cg.elapsed().as_nanos()).unwrap_or(u64::MAX);
+     let report = AotCompileReport {
+-        target: AotTarget::AArch64Linux,
++        target: if macos {
++            AotTarget::AArch64Macos
++        } else {
++            AotTarget::AArch64Linux
++        },
+         elf_bytes: elf.len(),
+         machine_code_bytes,
+         simd_vectorized,
+@@ -10284,6 +10804,8 @@ fn sc_emit_unit_aarch64(
+     let mut body = Arm64Asm {
+         code: body_buf,
+         shared_lib_trap: asm.shared_lib_trap,
++        macos: asm.macos,
++        macos_shim_calls: Vec::new(),
+     };
+     let mut ctrl_stack: Vec<A64CtrlFrame> = Vec::new();
+     let mut epilogue_patches: Vec<usize> = Vec::new();
+@@ -12414,6 +12936,22 @@ fn sc_emit_unit_aarch64(
+                         arg_homes[5] = Some(scratch.get_home(arg5_raw as usize, unit_nodes));
+                     }
+                 }
++                if let Some(cb_fid) = a64_callback_func_id(&tables.ffi_meta, imp) {
++                    if !body.macos {
++                        return Err(AotError::UnsupportedGraph(
++                            "lib=\"rulcb\" callback thunks are only supported on aarch64-macos",
++                        ));
++                    }
++                    alloc.expire_at(idx, scratch);
++                    let p = body.adrp_add_placeholder(X0);
++                    patches.func_addr_patches.push((p, A64_CB_TAG | cb_fid));
++                    if uc > 0 {
++                        let dst = alloc.alloc_home(ElemType::I64, eff_lu, spans_bar, scratch);
++                        a64_store_gpr_home(&mut body, dst, X0, spill_base_slot);
++                        scratch.set_home(idx, dst)?;
++                    }
++                    continue;
++                }
+                 let ffi_id_u16 = u16::try_from(ffi_id_raw)
+                     .map_err(|_e| AotError::UnsupportedGraph("FfiCall id exceeds u16"))?;
+                 emit_a64_ffi_call(
+@@ -12550,6 +13088,9 @@ fn sc_emit_unit_aarch64(
+ 
+     let body_base = asm.pos();
+     asm.code.extend_from_slice(&body.code);
++    for p in body.macos_shim_calls.drain(..) {
++        asm.macos_shim_calls.push(p.saturating_add(body_base));
++    }
+     let mut recycled_body = body.code;
+     recycled_body.clear();
+     let _ = A64_BODY_TLS.try_with(|cell| {
+@@ -14336,8 +14877,17 @@ fn compile_aarch64_structured(
+     verify_ns: u64,
+     t_cg: Instant,
+     export_meta: Option<&ExportMetadata>,
++    macos: bool,
+ ) -> Result<(Vec<u8>, AotCompileReport), AotError> {
+     let shared_lib = export_meta.is_some();
++    if macos {
++        if shared_lib {
++            return Err(AotError::UnsupportedGraph(
++                "aarch64-macos: `--shared` (.dylib) output is not yet supported",
++            ));
++        }
++        a64_macos_check_supported(program)?;
++    }
+     if !program.arenas.is_empty() {
+         return Err(AotError::UnsupportedGraph(
+             "structured control-flow AOT requires scalar-only programs without columnar arenas",
+@@ -14570,7 +15120,22 @@ fn compile_aarch64_structured(
+         || !tables.call_tables.is_empty()
+         || has_any_ln_or_exp;
+ 
+-    let dyn_prep = if let Some(exports) = export_meta {
++    let macos_link = if macos {
++        Some(a64_macos_link_tables(&effective_ffi_meta))
++    } else {
++        None
++    };
++    let mut cb_funcs: Vec<usize> = Vec::new();
++    for imp in &effective_ffi_meta.imports {
++        if let Some(fid) = a64_callback_func_id(&effective_ffi_meta, imp) {
++            if !cb_funcs.contains(&fid) {
++                cb_funcs.push(fid);
++            }
++        }
++    }
++    let dyn_prep = if macos {
++        None
++    } else if let Some(exports) = export_meta {
+         Some(prepare_aarch64_shared_lib_elf64_prefix(
+             &effective_ffi_meta,
+             exports,
+@@ -14584,14 +15149,18 @@ fn compile_aarch64_structured(
+             has_rodata,
+         )?)
+     };
+-    let code_offset = if let Some(ref prep) = dyn_prep {
++    let code_offset = if let Some((ref dylibs, _)) = macos_link {
++        crate::macho::macho_code_offset(dylibs)
++    } else if let Some(ref prep) = dyn_prep {
+         prep.text_file_offset
+     } else if has_rodata {
+         ELF_EHDR_SIZE + 2 * ELF_PHDR_SIZE
+     } else {
+         ELF_CODE_OFFSET
+     };
+-    let text_vaddr = if let Some(ref prep) = dyn_prep {
++    let text_vaddr = if macos {
++        crate::macho::MACHO_BASE_VADDR.saturating_add(code_offset as u64)
++    } else if let Some(ref prep) = dyn_prep {
+         prep.text_vaddr
+     } else {
+         ELF_BASE_VADDR.saturating_add(code_offset as u64)
+@@ -14599,6 +15168,10 @@ fn compile_aarch64_structured(
+ 
+     let mut asm = Arm64Asm::with_capacity(512 + program.nodes.len().saturating_mul(6));
+     asm.shared_lib_trap = shared_lib;
++    asm.macos = macos;
++    if macos {
++        emit_a64_macos_entry_adapter(&mut asm)?;
++    }
+     let mut patches = A64PatchLists {
+         call_patches: Vec::new(),
+         func_addr_patches: Vec::new(),
+@@ -14724,6 +15297,16 @@ fn compile_aarch64_structured(
+                 )?;
+             }
+ 
++            if let Some((_, ref imports)) = macos_link {
++                if !cb_funcs.is_empty() {
++                    let ctx_id = u16::try_from(imports.len().saturating_sub(2))
++                        .map_err(|_e| AotError::UnsupportedGraph("too many FFI imports"))?;
++                    let p = asm.adrp_add_placeholder(X16);
++                    patches.got_patches.push((p, ctx_id));
++                    asm.str_x_uoff(X28_META, X16, 0);
++                }
++            }
++
+             // 3. Initialize packed remaining depth + stack-unit budget in `x27`.
+             let init_budget = (u64::from(MAX_CALL_DEPTH) << 22) | u64::from(MAX_STACK_UNITS);
+             asm.mov_imm64(X27_BUDGET, init_budget);
+@@ -14953,6 +15536,26 @@ fn compile_aarch64_structured(
+         }
+     }
+ 
++    // macOS: append the Linux->XNU syscall shim and route every `svc0()` site to it.
++    let mut cb_thunk_offsets: Vec<(usize, usize)> = Vec::new();
++    if let Some((_, ref imports)) = macos_link {
++        let clock_id = u16::try_from(imports.len().saturating_sub(1))
++            .map_err(|_e| AotError::UnsupportedGraph("too many FFI imports"))?;
++        let shim_got = a64_macos_emit_shim(&mut asm, clock_id)?;
++        patches.got_patches.extend(shim_got);
++        if !cb_funcs.is_empty() {
++            let ctx_id = clock_id.saturating_sub(1);
++            cb_thunk_offsets =
++                a64_macos_emit_callback_thunks(
++                &mut asm,
++                &cb_funcs,
++                ctx_id,
++                &mut patches.got_patches,
++                &mut patches.call_patches,
++            );
++        }
++    }
++
+     // Patch direct function calls and stub calls/branches inside `.text`.
+     for (patch_pos, target_id) in patches.call_patches {
+         let target_off = func_offsets
+@@ -15020,6 +15623,21 @@ fn compile_aarch64_structured(
+ 
+     // Patch `TaskSpawn` `ADRP+ADD` function address materializations against true `text_vaddr`.
+     for (adrp_pos, target_id) in patches.func_addr_patches {
++        if target_id & A64_CB_TAG != 0 {
++            let fid = target_id & !A64_CB_TAG;
++            let off = cb_thunk_offsets
++                .iter()
++                .find(|(f, _)| *f == fid)
++                .map(|(_, o)| *o)
++                .ok_or(AotError::UnsupportedGraph("unresolved rulcb callback thunk"))?;
++            patch_adrp_add_vaddr(
++                &mut elf,
++                code_offset.saturating_add(adrp_pos),
++                text_vaddr.saturating_add(adrp_pos as u64),
++                text_vaddr.saturating_add(off as u64),
++            )?;
++            continue;
++        }
+         let target_code_off =
+             func_offsets
+                 .get(target_id)
+@@ -15039,11 +15657,18 @@ fn compile_aarch64_structured(
+     let text_vaddr_end = text_vaddr.saturating_add(machine_code_bytes as u64);
+     let rodata_segment =
+         if has_rodata {
+-            let rodata_file_offset =
++            let rodata_file_offset = if macos {
++                (elf.len() + 15) & !15
++            } else {
+                 usize::try_from(align_up_4096(elf.len() as u64)).map_err(|_e| {
+                     AotError::UnsupportedGraph("AArch64 rodata offset exceeds address space")
+-                })?;
+-            let rodata_vaddr = a64_next_seg_vaddr(text_vaddr_end, rodata_file_offset as u64);
++                })?
++            };
++            let rodata_vaddr = if macos {
++                crate::macho::MACHO_BASE_VADDR.saturating_add(rodata_file_offset as u64)
++            } else {
++                a64_next_seg_vaddr(text_vaddr_end, rodata_file_offset as u64)
++            };
+             elf.resize(rodata_file_offset, 0);
+             let mut rodata: Vec<u8> = Vec::with_capacity(
+                 program.const_data.len()
+@@ -15154,7 +15779,10 @@ fn compile_aarch64_structured(
+             None
+         };
+ 
+-    if let Some(ref prep) = dyn_prep {
++    if let Some((ref dylibs, ref imports)) = macos_link {
++        let _ = rodata_segment;
++        a64_macos_finalize(&mut elf, code_offset, dylibs, imports, &patches.got_patches)?;
++    } else if let Some(ref prep) = dyn_prep {
+         if shared_lib {
+             finalize_aarch64_shared_lib_elf64(
+                 &mut elf,
+@@ -15183,7 +15811,11 @@ fn compile_aarch64_structured(
+ 
+     let codegen_ns = u64::try_from(t_cg.elapsed().as_nanos()).unwrap_or(u64::MAX);
+     let report = AotCompileReport {
+-        target: AotTarget::AArch64Linux,
++        target: if macos {
++            AotTarget::AArch64Macos
++        } else {
++            AotTarget::AArch64Linux
++        },
+         elf_bytes: elf.len(),
+         machine_code_bytes,
+         simd_vectorized: any_simd_vectorized,
+diff --git a/src/bin/rul.rs b/src/bin/rul.rs
+index d33a21c..99cbcb7 100644
+--- a/src/bin/rul.rs
++++ b/src/bin/rul.rs
+@@ -87,8 +87,11 @@ COMMANDS:
+                           Run the single-pass O(N) static verifier (defaults to src/main.rls)
+     link [--json] <mods...> -o <out.rl> [--entry <name>] [--cap <hex>]
+                           Verify and link modular .rl/.rls files into a single verified .rl executable
+-    build [--target x86_64|aarch64] [file]
+-                        Pack .rls -> build/*.rl and compile standalone Linux ELF64 binary (defaults to host CPU)
++    build [--target x86_64|aarch64|aarch64-macos] [file]
++                        Pack .rls -> build/*.rl and compile a standalone native binary (Linux ELF64, or
++                        signed Apple Silicon Mach-O for aarch64-macos; defaults to the host)
++    bundle [file] [--name <App Name>] [--id <bundle.id>] [--version <x.y>] [-o <dir>]
++                        Compile for aarch64-macos and wrap it in a double-clickable <App Name>.app
+     run [--tier0 | --diff-ro] [file] [-- <args...>]
+                         Verify and execute (.rl/.rls); defaults to dual Tier 0 == AOT for pure compute or single native AOT for OS I/O
+     autotune [file]     Autotune hardware ScheduleHint (AutoL1Tile, SimdStream, MultiCore)
+@@ -759,6 +762,7 @@ struct ParsedBuildArgs<'a> {
+ fn parse_build_args(args: &[String]) -> Result<ParsedBuildArgs<'_>, String> {
+     let mut file_arg: Option<&str> = None;
+     let mut target = AotTarget::host();
++    let mut explicit_target = false;
+     let mut shared = false;
+     let mut header_path: Option<PathBuf> = None;
+     let mut output_path: Option<PathBuf> = None;
+@@ -769,12 +773,14 @@ fn parse_build_args(args: &[String]) -> Result<ParsedBuildArgs<'_>, String> {
+         };
+         if arg == "--target" {
+             let val = args.get(i + 1).map(String::as_str).ok_or_else(|| {
+-                "missing value after `--target` (expected `x86_64` or `aarch64`)".to_owned()
++                "missing value after `--target` (expected `x86_64`, `aarch64` or `aarch64-macos`)".to_owned()
+             })?;
+             target = AotTarget::parse(val)?;
++            explicit_target = true;
+             i += 2;
+         } else if let Some(val) = arg.strip_prefix("--target=") {
+             target = AotTarget::parse(val)?;
++            explicit_target = true;
+             i += 1;
+         } else if arg == "--shared" {
+             shared = true;
+@@ -804,7 +810,7 @@ fn parse_build_args(args: &[String]) -> Result<ParsedBuildArgs<'_>, String> {
+             i += 1;
+         } else if arg.starts_with('-') {
+             return Err(format!(
+-                "unknown flag `{arg}` for `rul build` (supported: `--shared`, `--header <path.h>`, `-o <out>`, `--target x86_64|aarch64`)"
++                "unknown flag `{arg}` for `rul build` (supported: `--shared`, `--header <path.h>`, `-o <out>`, `--target x86_64|aarch64|aarch64-macos`)"
+             ));
+         } else if file_arg.is_none() {
+             file_arg = Some(arg);
+@@ -818,6 +824,10 @@ fn parse_build_args(args: &[String]) -> Result<ParsedBuildArgs<'_>, String> {
+     if header_path.is_some() && !shared {
+         return Err("`--header <path.h>` requires `--shared` for `rul build`".to_owned());
+     }
++    if shared && !explicit_target {
++        // Shared libraries are ELF-only; keep the historical host-arch Linux default.
++        target = AotTarget::host_elf();
++    }
+     Ok(ParsedBuildArgs {
+         file_arg,
+         target,
+@@ -960,11 +970,12 @@ fn build_program_for_target_with_out(
+ 
+     if status_to_stderr {
+         eprintln!(
+-            "[RUL BUILD OK] {} -> {} ({rl_bytes} B) + {} ({} B ELF64 {}, SIMD={}, AVX2={}) | Nodes={} | Verify={} ns | Codegen={} ns | Total={total_us:.1} us",
++            "[RUL BUILD OK] {} -> {} ({rl_bytes} B) + {} ({} B {} {}, SIMD={}, AVX2={}) | Nodes={} | Verify={} ns | Codegen={} ns | Total={total_us:.1} us",
+             entry.display(),
+             rl_out.display(),
+             exe_out.display(),
+             aot_rep.elf_bytes,
++            if aot_rep.target.is_macho() { "Mach-O" } else { "ELF64" },
+             aot_rep.target,
+             aot_rep.simd_vectorized,
+             aot_rep.avx2_vectorized,
+@@ -974,11 +985,12 @@ fn build_program_for_target_with_out(
+         );
+     } else {
+         println!(
+-            "[RUL BUILD OK] {} -> {} ({rl_bytes} B) + {} ({} B ELF64 {}, SIMD={}, AVX2={}) | Nodes={} | Verify={} ns | Codegen={} ns | Total={total_us:.1} us",
++            "[RUL BUILD OK] {} -> {} ({rl_bytes} B) + {} ({} B {} {}, SIMD={}, AVX2={}) | Nodes={} | Verify={} ns | Codegen={} ns | Total={total_us:.1} us",
+             entry.display(),
+             rl_out.display(),
+             exe_out.display(),
+             aot_rep.elf_bytes,
++            if aot_rep.target.is_macho() { "Mach-O" } else { "ELF64" },
+             aot_rep.target,
+             aot_rep.simd_vectorized,
+             aot_rep.avx2_vectorized,
+@@ -1551,6 +1563,203 @@ fn cmd_trace(arg: Option<&str>) -> Result<(), String> {
+     Ok(())
+ }
+ 
++fn bundle_sanitize(name: &str) -> String {
++    let s: String = name
++        .chars()
++        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '.' { c } else { '-' })
++        .collect();
++    let s = s.trim_matches('-').to_owned();
++    if s.is_empty() { "app".to_owned() } else { s }
++}
++
++fn plist_escape(s: &str) -> String {
++    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
++}
++
++/// `rul bundle [file.rls|file.rl] [--name <App Name>] [--id <bundle.id>] [--version <x.y>] [--agent] [-o <dir>]`
++///
++/// Compiles for `aarch64-macos` and wraps the executable in a double-clickable `.app` bundle
++/// (`Contents/MacOS/<exe>`, `Info.plist`, `PkgInfo`), re-signing it ad hoc with the bundle id.
++fn cmd_bundle(args: &[String]) -> Result<(), String> {
++    let mut file_arg: Option<&str> = None;
++    let mut name: Option<String> = None;
++    let mut bundle_id: Option<String> = None;
++    let mut version = "1.0".to_owned();
++    let mut out_dir = PathBuf::from("build");
++    let mut agent = false;
++    let mut icon: Option<PathBuf> = None;
++    let mut exe_override: Option<String> = None;
++    let mut i = 0usize;
++    while i < args.len() {
++        let a = args[i].as_str();
++        let val = |i: usize| -> Result<String, String> {
++            args.get(i + 1)
++                .cloned()
++                .ok_or_else(|| format!("missing value after `{a}`"))
++        };
++        match a {
++            "--name" => {
++                name = Some(val(i)?);
++                i += 2;
++            }
++            "--id" => {
++                bundle_id = Some(val(i)?);
++                i += 2;
++            }
++            "--version" => {
++                version = val(i)?;
++                i += 2;
++            }
++            "-o" | "--output" => {
++                out_dir = PathBuf::from(val(i)?);
++                i += 2;
++            }
++            "--agent" => {
++                agent = true;
++                i += 1;
++            }
++            "--icon" => {
++                icon = Some(PathBuf::from(val(i)?));
++                i += 2;
++            }
++            "--exe" => {
++                exe_override = Some(val(i)?);
++                i += 2;
++            }
++            _ if a.starts_with('-') => {
++                return Err(format!(
++                    "unknown flag `{a}` for `rul bundle` (supported: `--name`, `--id`, `--version`, `--agent`, `--icon <file.icns>`, `--exe <name>`, `-o <dir>`)"
++                ))
++            }
++            _ => {
++                file_arg = Some(a);
++                i += 1;
++            }
++        }
++    }
++    let entry = resolve_entry_path(file_arg)?;
++    let stem = entry
++        .file_stem()
++        .and_then(|s| s.to_str())
++        .unwrap_or("app")
++        .to_owned();
++    let app_name = name.unwrap_or_else(|| stem.clone());
++    let exe_name = bundle_sanitize(exe_override.as_deref().unwrap_or(&app_name));
++    let bundle_id =
++        bundle_id.unwrap_or_else(|| format!("org.rul-lang.{}", bundle_sanitize(&stem).to_lowercase()));
++
++    let app_dir = out_dir.join(format!("{app_name}.app"));
++    let contents = app_dir.join("Contents");
++    let macos_dir = contents.join("MacOS");
++    if app_dir.exists() {
++        fs::remove_dir_all(&app_dir)
++            .map_err(|e| format!("failed to replace {}: {e}", app_dir.display()))?;
++    }
++    fs::create_dir_all(&macos_dir)
++        .map_err(|e| format!("failed to create {}: {e}", macos_dir.display()))?;
++    let exe_path = macos_dir.join(&exe_name);
++    let entry_str = entry
++        .to_str()
++        .ok_or_else(|| "invalid UTF-8 input path".to_owned())?;
++    build_program_for_target_with_out(
++        Some(entry_str),
++        AotTarget::AArch64Macos,
++        Some(exe_path.clone()),
++        false,
++    )?;
++
++    let mut bytes = fs::read(&exe_path).map_err(|e| format!("failed to read executable: {e}"))?;
++    rul::macho::resign_macho_identifier(&mut bytes, &bundle_id)?;
++    fs::write(&exe_path, &bytes).map_err(|e| format!("failed to write executable: {e}"))?;
++    #[cfg(unix)]
++    {
++        use std::os::unix::fs::PermissionsExt;
++        fs::set_permissions(&exe_path, fs::Permissions::from_mode(0o755))
++            .map_err(|e| format!("failed to chmod executable: {e}"))?;
++    }
++
++    let plist = format!(
++        r#"<?xml version="1.0" encoding="UTF-8"?>
++<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
++<plist version="1.0">
++<dict>
++	<key>CFBundleDevelopmentRegion</key>
++	<string>en</string>
++	<key>CFBundleExecutable</key>
++	<string>{exe}</string>
++	<key>CFBundleIdentifier</key>
++	<string>{id}</string>
++	<key>CFBundleInfoDictionaryVersion</key>
++	<string>6.0</string>
++	<key>CFBundleName</key>
++	<string>{name}</string>
++	<key>CFBundleDisplayName</key>
++	<string>{name}</string>
++	<key>CFBundlePackageType</key>
++	<string>APPL</string>
++	<key>CFBundleShortVersionString</key>
++	<string>{ver}</string>
++	<key>CFBundleVersion</key>
++	<string>{ver}</string>
++	<key>LSMinimumSystemVersion</key>
++	<string>11.0</string>
++	<key>NSHighResolutionCapable</key>
++	<true/>
++	<key>NSPrincipalClass</key>
++	<string>NSApplication</string>{agent}{icon}
++</dict>
++</plist>
++"#,
++        agent = if agent {
++            "\n\t<key>LSUIElement</key>\n\t<true/>"
++        } else {
++            ""
++        },
++        icon = if icon.is_some() {
++            "\n\t<key>CFBundleIconFile</key>\n\t<string>AppIcon</string>"
++        } else {
++            ""
++        },
++        exe = plist_escape(&exe_name),
++        id = plist_escape(&bundle_id),
++        name = plist_escape(&app_name),
++        ver = plist_escape(&version),
++    );
++    fs::write(contents.join("Info.plist"), plist)
++        .map_err(|e| format!("failed to write Info.plist: {e}"))?;
++    if let Some(icon) = &icon {
++        let res = contents.join("Resources");
++        fs::create_dir_all(&res).map_err(|e| format!("failed to create {}: {e}", res.display()))?;
++        fs::copy(icon, res.join("AppIcon.icns"))
++            .map_err(|e| format!("failed to copy icon {}: {e}", icon.display()))?;
++    }
++    fs::write(contents.join("PkgInfo"), b"APPL????")
++        .map_err(|e| format!("failed to write PkgInfo: {e}"))?;
++    // Seal the whole bundle (Info.plist + resources) with an ad-hoc signature so that TCC
++    // (Accessibility, Input Monitoring, ...) accepts it; the linker-style signature written by
++    // the compiler only covers the executable.
++    if Path::new("/usr/bin/codesign").exists() {
++        // Designated requirement = bundle identifier (not the per-build cdhash), so privacy
++        // permissions survive rebuilds during development.
++        let requirement = format!("=designated => identifier \"{bundle_id}\"");
++        let status = std::process::Command::new("/usr/bin/codesign")
++            .args(["--force", "--sign", "-", "--identifier", bundle_id.as_str()])
++            .arg(format!("-r{requirement}"))
++            .arg(&app_dir)
++            .status()
++            .map_err(|e| format!("failed to run codesign: {e}"))?;
++        if !status.success() {
++            return Err(format!("codesign failed for {}", app_dir.display()));
++        }
++    }
++    println!(
++        "[RUL BUNDLE OK] {} (CFBundleIdentifier={bundle_id}) — launch with: open \"{}\"",
++        app_dir.display(),
++        app_dir.display()
++    );
++    Ok(())
++}
++
+ fn main() -> ExitCode {
+     let args: Vec<String> = std::env::args().collect();
+     let Some(cmd) = args.get(1).map(String::as_str) else {
+@@ -1570,6 +1779,7 @@ fn main() -> ExitCode {
+         "link" => cmd_link(args.get(2..).unwrap_or(&[])),
+         "build" | "compile" => cmd_build(args.get(2..).unwrap_or(&[])).map(|_| ExitCode::SUCCESS),
+         "run" => cmd_run(args.get(2..).unwrap_or(&[])),
++        "bundle" => cmd_bundle(args.get(2..).unwrap_or(&[])).map(|()| ExitCode::SUCCESS),
+         "autotune" => cmd_autotune(args.get(2).map(String::as_str)).map(|()| ExitCode::SUCCESS),
+         "trace" => cmd_trace(args.get(2).map(String::as_str)).map(|()| ExitCode::SUCCESS),
+         "inspect" => resolve_entry_path(args.get(2).map(String::as_str))
+diff --git a/src/bytecode.rs b/src/bytecode.rs
+index 6baf7f1..957f00a 100644
+--- a/src/bytecode.rs
++++ b/src/bytecode.rs
+@@ -2779,7 +2779,14 @@ impl FfiMetadata {
+                     "invalid FFI C symbol identifier",
+                 ));
+             }
+-            if !seen_imports.insert((imp.lib_idx, imp.sym.as_str())) {
++            // The same C symbol may be imported several times with distinct signatures (e.g. the
++            // Objective-C `objc_msgSend` trampoline); exact duplicates remain invalid.
++            if !seen_imports.insert((
++                imp.lib_idx,
++                imp.sym.as_str(),
++                imp.arity,
++                format!("{:?}{:?}", imp.params, imp.ret),
++            )) {
+                 return Err(RulFormatError::InvalidFfiMetadata(
+                     "duplicate (lib, sym) entry in ffi_meta",
+                 ));
+@@ -2883,7 +2890,12 @@ impl FfiMetadata {
+         for _ in 0..hdr.import_count {
+             let rec = decode_rlff_import_record(bytes, offset, hdr.version, hdr.lib_count)?;
+             offset = rec.next_offset;
+-            if !seen_imports.insert((rec.lib_idx, rec.sym_bytes)) {
++            if !seen_imports.insert((
++                rec.lib_idx,
++                rec.sym_bytes,
++                rec.arity,
++                format!("{:?}{:?}", rec.params, rec.ret),
++            )) {
+                 return Err(RulFormatError::InvalidFfiMetadata(
+                     "duplicate (lib, sym) entry in ffi_meta",
+                 ));
+diff --git a/src/ffi.rs b/src/ffi.rs
+index 5bf42a0..0286568 100644
+--- a/src/ffi.rs
++++ b/src/ffi.rs
+@@ -5,7 +5,6 @@
+ //! Multi-Core engine, or emit standalone `ELF64` binaries into caller-owned buffers using
+ //! fixed-layout `#[repr(C)]` status pods while maintaining `#![forbid(unsafe_code)]`.
+ 
+-use crate::aot::compile_to_elf64_bytes;
+ use crate::bytecode::RulProgram;
+ use crate::engine::{autotune_schedule, execute_tier2_with_zonemap, ArenaZoneMap, RuntimeValue};
+ use crate::verifier::verify_program;
+@@ -179,7 +178,9 @@ pub fn rul_embed_compile_elf64_to_buffer(
+         };
+     };
+ 
+-    let Ok((elf_vec, report)) = compile_to_elf64_bytes(&prog) else {
++    let Ok((elf_vec, report)) =
++        crate::aot::compile_to_elf64_bytes_for_target(&prog, crate::aot::AotTarget::host_elf())
++    else {
+         return RulFfiAotResult {
+             status: RUL_ERR_AOT,
+             elf_bytes: 0,
+diff --git a/src/lib.rs b/src/lib.rs
+index 52e44f0..f0cfb1e 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -25,6 +25,7 @@ pub mod fuzz_harness;
+ #[cfg(any(test, kani))]
+ mod kani_proofs;
+ pub mod linker;
++pub mod macho;
+ pub mod mcp;
+ pub mod mcp_catalog;
+ pub mod suite10;
+@@ -83,6 +84,8 @@ mod v10_mcp_rc2_tests;
+ mod v11_rlfx_shared_lib_tests;
+ #[cfg(test)]
+ mod v11_worker_ffi_pthread_tests;
++#[cfg(test)]
++mod v12_macos_tests;
+ 
+ #[cfg(test)]
+ mod tests {
+diff --git a/src/macho.rs b/src/macho.rs
+new file mode 100644
+index 0000000..92c775e
+--- /dev/null
++++ b/src/macho.rs
+@@ -0,0 +1,760 @@
++//! Zero-dependency `Mach-O 64` (`CPU_TYPE_ARM64`) executable container writer for the
++//! `AArch64Macos` AOT target.
++//!
++//! The AArch64 code generator emits position-independent machine code (every code/data reference
++//! is an `ADRP+ADD` PC-relative pair), so the container uses an identity layout:
++//! `vmaddr = MACHO_BASE_VADDR + file_offset` for every segment. That lets the shared AArch64
++//! backend compute final virtual addresses for `rodata` and `.got` patches before the Mach-O
++//! headers are written.
++//!
++//! File layout (16 KiB Apple Silicon pages):
++//!
++//! ```text
++//! 0x0000                 mach_header_64 + load commands      ┐
++//! code_offset            __TEXT,__text (machine code+rodata) ┘ __TEXT  (r-x)
++//! data_off  (16K-aligned) __DATA,__data (C ABI import GOT)      __DATA  (rw-)
++//! linkedit_off (16K)     bind opcodes | strtab | CodeSignature __LINKEDIT (r--)
++//! ```
++//!
++//! Imports are bound eagerly by `/usr/lib/dyld` through classic `LC_DYLD_INFO_ONLY` bind opcodes
++//! (two-level namespace, one `LC_LOAD_DYLIB` per library, `libSystem.B.dylib` always ordinal 1).
++//! The image is signed with an embedded ad-hoc, linker-signed `SHA-256` `CodeDirectory`
++//! (required by the Apple Silicon kernel for every executable page).
++
++/// Base virtual address of `__TEXT` (directly above the 4 GiB `__PAGEZERO`).
++pub(crate) const MACHO_BASE_VADDR: u64 = 0x1_0000_0000;
++/// Apple Silicon VM page size.
++pub(crate) const MACHO_PAGE: u64 = 0x4000;
++/// Always-linked system library (ordinal 1).
++pub(crate) const MACHO_LIBSYSTEM: &str = "/usr/lib/libSystem.B.dylib";
++
++const MH_MAGIC_64: u32 = 0xfeed_facf;
++const CPU_TYPE_ARM64: u32 = 0x0100_000c;
++const MH_EXECUTE: u32 = 2;
++const MH_NOUNDEFS: u32 = 0x1;
++const MH_DYLDLINK: u32 = 0x4;
++const MH_TWOLEVEL: u32 = 0x80;
++const MH_PIE: u32 = 0x20_0000;
++
++const LC_SEGMENT_64: u32 = 0x19;
++const LC_SYMTAB: u32 = 0x2;
++const LC_DYSYMTAB: u32 = 0xb;
++const LC_LOAD_DYLIB: u32 = 0xc;
++const LC_LOAD_DYLINKER: u32 = 0xe;
++const LC_UUID: u32 = 0x1b;
++const LC_CODE_SIGNATURE: u32 = 0x1d;
++const LC_DYLD_INFO_ONLY: u32 = 0x8000_0022;
++const LC_MAIN: u32 = 0x8000_0028;
++const LC_BUILD_VERSION: u32 = 0x32;
++
++const PLATFORM_MACOS: u32 = 1;
++const MACOS_MIN_VERSION: u32 = 0x000b_0000; // 11.0
++const MACOS_SDK_VERSION: u32 = 0x000f_0000; // 15.0
++
++const S_ATTR_PURE_INSTRUCTIONS: u32 = 0x8000_0000;
++const S_ATTR_SOME_INSTRUCTIONS: u32 = 0x0000_0400;
++
++const DYLINKER_PATH: &str = "/usr/lib/dyld";
++
++const SEG_CMD_SIZE: usize = 72;
++const SECT_SIZE: usize = 80;
++const HEADER_SIZE: usize = 32;
++
++/// Input description for [`finalize_macho_executable`].
++pub(crate) struct MachoExecSpec<'a> {
++    /// File offset where machine code starts (value returned by [`macho_code_offset`]).
++    pub code_offset: usize,
++    /// File offset of the program entry point (`LC_MAIN entryoff`).
++    pub entry_off: usize,
++    /// Dylib install names in ordinal order (ordinal `1` MUST be [`MACHO_LIBSYSTEM`]).
++    pub dylibs: &'a [String],
++    /// Imported C symbols (`(dylib index into dylibs, C name without leading underscore)`),
++    /// GOT slot `i` = `imports[i]`.
++    pub imports: &'a [(usize, String)],
++    /// Code-signing identifier (e.g. output file stem).
++    pub ident: &'a str,
++}
++
++fn pad8(n: usize) -> usize {
++    (n + 7) & !7
++}
++
++/// Rounds `n` up to the next Apple Silicon page boundary.
++#[must_use]
++pub(crate) fn align_page(n: u64) -> u64 {
++    (n + MACHO_PAGE - 1) & !(MACHO_PAGE - 1)
++}
++
++fn dylib_cmd_size(name: &str) -> usize {
++    pad8(24 + name.len() + 1)
++}
++
++fn load_commands_size(dylibs: &[String]) -> (u32, usize) {
++    let mut n = 0u32;
++    let mut sz = 0usize;
++    let mut add = |s: usize| {
++        n += 1;
++        sz += s;
++    };
++    add(SEG_CMD_SIZE); // __PAGEZERO
++    add(SEG_CMD_SIZE + SECT_SIZE); // __TEXT,__text
++    add(SEG_CMD_SIZE + SECT_SIZE); // __DATA,__data
++    add(SEG_CMD_SIZE); // __LINKEDIT
++    add(48); // LC_DYLD_INFO_ONLY
++    add(24); // LC_SYMTAB
++    add(80); // LC_DYSYMTAB
++    add(pad8(12 + DYLINKER_PATH.len() + 1)); // LC_LOAD_DYLINKER
++    add(24); // LC_UUID
++    add(24); // LC_BUILD_VERSION (ntools = 0)
++    add(24); // LC_MAIN
++    for d in dylibs {
++        add(dylib_cmd_size(d));
++    }
++    add(16); // LC_CODE_SIGNATURE
++    (n, sz)
++}
++
++/// Returns the 16-byte aligned file offset where `__text` begins for the given dylib set.
++#[must_use]
++pub(crate) fn macho_code_offset(dylibs: &[String]) -> usize {
++    let (_, sz) = load_commands_size(dylibs);
++    // Leave slack so tools like `install_name_tool`/`codesign` can grow commands in place.
++    (HEADER_SIZE + sz + 256 + 15) & !15
++}
++
++/// File offset (and `vmaddr - MACHO_BASE_VADDR`) of the `__DATA` GOT for an image whose
++/// `__TEXT` contents end at `text_end`.
++#[must_use]
++pub(crate) fn macho_data_offset(text_end: usize) -> usize {
++    align_page(text_end as u64) as usize
++}
++
++/// Maps a Linux-style `RLFF` library name (`libsqlite3.so.0`, `libc.so.6`, ...) to a macOS
++/// install name. Absolute paths and `.dylib` names pass through unchanged.
++#[must_use]
++pub(crate) fn macos_install_name(lib: &str) -> String {
++    if lib.starts_with('/') {
++        return lib.to_owned();
++    }
++    if lib.ends_with(".dylib") {
++        return format!("/usr/lib/{lib}");
++    }
++    if let Some(fw) = lib.strip_suffix(".framework") {
++        return format!("/System/Library/Frameworks/{fw}.framework/{fw}");
++    }
++    let stem = lib.split(".so").next().unwrap_or(lib);
++    match stem {
++        "libc" | "libm" | "libpthread" | "libdl" | "librt" => MACHO_LIBSYSTEM.to_owned(),
++        "libobjc" => "/usr/lib/libobjc.A.dylib".to_owned(),
++        "AppKit" | "Foundation" | "CoreFoundation" | "CoreGraphics" | "QuartzCore"
++        | "WebKit" | "Cocoa" | "CoreText" | "Security" | "Metal" => {
++            format!("/System/Library/Frameworks/{stem}.framework/{stem}")
++        }
++        _ => format!("/usr/lib/{stem}.dylib"),
++    }
++}
++
++struct W<'a>(&'a mut Vec<u8>);
++impl W<'_> {
++    fn u32(&mut self, v: u32) {
++        self.0.extend_from_slice(&v.to_le_bytes());
++    }
++    fn u64(&mut self, v: u64) {
++        self.0.extend_from_slice(&v.to_le_bytes());
++    }
++    fn name16(&mut self, s: &str) {
++        let mut b = [0u8; 16];
++        let n = s.len().min(16);
++        b[..n].copy_from_slice(&s.as_bytes()[..n]);
++        self.0.extend_from_slice(&b);
++    }
++    fn cstr_padded(&mut self, s: &str, total: usize) {
++        let start = self.0.len();
++        self.0.extend_from_slice(s.as_bytes());
++        self.0.push(0);
++        while self.0.len() - start < total {
++            self.0.push(0);
++        }
++    }
++    #[allow(clippy::too_many_arguments)]
++    fn segment(
++        &mut self,
++        name: &str,
++        vmaddr: u64,
++        vmsize: u64,
++        fileoff: u64,
++        filesize: u64,
++        prot: u32,
++        nsects: u32,
++    ) {
++        self.u32(LC_SEGMENT_64);
++        self.u32((SEG_CMD_SIZE + SECT_SIZE * nsects as usize) as u32);
++        self.name16(name);
++        self.u64(vmaddr);
++        self.u64(vmsize);
++        self.u64(fileoff);
++        self.u64(filesize);
++        self.u32(prot);
++        self.u32(prot);
++        self.u32(nsects);
++        self.u32(0);
++    }
++    #[allow(clippy::too_many_arguments)]
++    fn section(&mut self, sect: &str, seg: &str, addr: u64, size: u64, off: u32, align: u32, flags: u32) {
++        self.name16(sect);
++        self.name16(seg);
++        self.u64(addr);
++        self.u64(size);
++        self.u32(off);
++        self.u32(align);
++        self.u32(0); // reloff
++        self.u32(0); // nreloc
++        self.u32(flags);
++        self.u32(0);
++        self.u32(0);
++        self.u32(0);
++    }
++}
++
++fn uleb(out: &mut Vec<u8>, mut v: u64) {
++    loop {
++        let mut b = (v & 0x7f) as u8;
++        v >>= 7;
++        if v != 0 {
++            b |= 0x80;
++        }
++        out.push(b);
++        if v == 0 {
++            break;
++        }
++    }
++}
++
++fn build_bind_opcodes(imports: &[(usize, String)], data_seg_index: u8) -> Vec<u8> {
++    const BIND_OPCODE_DONE: u8 = 0x00;
++    const BIND_OPCODE_SET_DYLIB_ORDINAL_IMM: u8 = 0x10;
++    const BIND_OPCODE_SET_DYLIB_ORDINAL_ULEB: u8 = 0x20;
++    const BIND_OPCODE_SET_SYMBOL_TRAILING_FLAGS_IMM: u8 = 0x40;
++    const BIND_OPCODE_SET_TYPE_IMM: u8 = 0x50;
++    const BIND_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB: u8 = 0x70;
++    const BIND_OPCODE_DO_BIND: u8 = 0x90;
++    const BIND_TYPE_POINTER: u8 = 1;
++
++    let mut out = Vec::new();
++    out.push(BIND_OPCODE_SET_TYPE_IMM | BIND_TYPE_POINTER);
++    for (i, (lib_idx, sym)) in imports.iter().enumerate() {
++        if sym.is_empty() {
++            // Unbound private data slot (e.g. callback context); left zero-filled.
++            continue;
++        }
++        let ordinal = (*lib_idx as u64) + 1;
++        if ordinal < 16 {
++            out.push(BIND_OPCODE_SET_DYLIB_ORDINAL_IMM | ordinal as u8);
++        } else {
++            out.push(BIND_OPCODE_SET_DYLIB_ORDINAL_ULEB);
++            uleb(&mut out, ordinal);
++        }
++        out.push(BIND_OPCODE_SET_SYMBOL_TRAILING_FLAGS_IMM);
++        out.push(b'_');
++        out.extend_from_slice(sym.as_bytes());
++        out.push(0);
++        out.push(BIND_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB | data_seg_index);
++        uleb(&mut out, (i as u64) * 8);
++        out.push(BIND_OPCODE_DO_BIND);
++    }
++    out.push(BIND_OPCODE_DONE);
++    out
++}
++
++/// Writes the Mach-O header + load commands into `image[..code_offset]` (which the caller
++/// reserved), appends `__DATA` (zeroed GOT) and `__LINKEDIT` (bind opcodes, string table,
++/// ad-hoc code signature). `image.len()` on entry is the end of `__TEXT` contents.
++///
++/// # Errors
++/// Returns a static message if the reserved header area is too small or offsets overflow.
++pub(crate) fn finalize_macho_executable(
++    image: &mut Vec<u8>,
++    spec: &MachoExecSpec<'_>,
++) -> Result<(), &'static str> {
++    if spec.dylibs.first().map(String::as_str) != Some(MACHO_LIBSYSTEM) {
++        return Err("Mach-O dylib ordinal 1 must be libSystem");
++    }
++    if image.len() < spec.code_offset {
++        return Err("Mach-O image shorter than header reserve");
++    }
++    let text_end = image.len();
++    let data_off = macho_data_offset(text_end);
++    let got_bytes = (spec.imports.len() * 8).max(8);
++    let data_size = align_page(got_bytes as u64) as usize;
++    let linkedit_off = data_off + data_size;
++
++    // ---- __LINKEDIT payload ----
++    let bind = build_bind_opcodes(spec.imports, 2);
++    let mut linkedit = Vec::new();
++    let bind_off = linkedit_off;
++    linkedit.extend_from_slice(&bind);
++    while linkedit.len() % 8 != 0 {
++        linkedit.push(0);
++    }
++    let str_off = linkedit_off + linkedit.len();
++    linkedit.extend_from_slice(&[b' ', 0, 0, 0, 0, 0, 0, 0]);
++    while linkedit.len() % 16 != 0 {
++        linkedit.push(0);
++    }
++    let sig_off = linkedit_off + linkedit.len();
++    let sig_size = code_signature_size(sig_off, spec.ident);
++    let linkedit_size = linkedit.len() + sig_size;
++
++    // ---- header + load commands ----
++    let (ncmds, sizeofcmds) = load_commands_size(spec.dylibs);
++    let mut hdr = Vec::with_capacity(spec.code_offset);
++    let mut w = W(&mut hdr);
++    w.u32(MH_MAGIC_64);
++    w.u32(CPU_TYPE_ARM64);
++    w.u32(0);
++    w.u32(MH_EXECUTE);
++    w.u32(ncmds);
++    w.u32(sizeofcmds as u32);
++    w.u32(MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | MH_PIE);
++    w.u32(0);
++
++    w.segment("__PAGEZERO", 0, MACHO_BASE_VADDR, 0, 0, 0, 0);
++    let text_seg_size = data_off as u64;
++    w.segment("__TEXT", MACHO_BASE_VADDR, text_seg_size, 0, text_seg_size, 5, 1);
++    w.section(
++        "__text",
++        "__TEXT",
++        MACHO_BASE_VADDR + spec.code_offset as u64,
++        (text_end - spec.code_offset) as u64,
++        spec.code_offset as u32,
++        4,
++        S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS,
++    );
++    w.segment(
++        "__DATA",
++        MACHO_BASE_VADDR + data_off as u64,
++        data_size as u64,
++        data_off as u64,
++        data_size as u64,
++        3,
++        1,
++    );
++    w.section(
++        "__data",
++        "__DATA",
++        MACHO_BASE_VADDR + data_off as u64,
++        got_bytes as u64,
++        data_off as u32,
++        3,
++        0,
++    );
++    w.segment(
++        "__LINKEDIT",
++        MACHO_BASE_VADDR + linkedit_off as u64,
++        align_page(linkedit_size as u64),
++        linkedit_off as u64,
++        linkedit_size as u64,
++        1,
++        0,
++    );
++    // LC_DYLD_INFO_ONLY
++    w.u32(LC_DYLD_INFO_ONLY);
++    w.u32(48);
++    w.u32(0); // rebase_off
++    w.u32(0);
++    w.u32(bind_off as u32);
++    w.u32(bind.len() as u32);
++    w.u32(0); // weak
++    w.u32(0);
++    w.u32(0); // lazy
++    w.u32(0);
++    w.u32(0); // export
++    w.u32(0);
++    // LC_SYMTAB
++    w.u32(LC_SYMTAB);
++    w.u32(24);
++    w.u32(0);
++    w.u32(0);
++    w.u32(str_off as u32);
++    w.u32(8);
++    // LC_DYSYMTAB (all empty)
++    w.u32(LC_DYSYMTAB);
++    w.u32(80);
++    for _ in 0..18 {
++        w.u32(0);
++    }
++    // LC_LOAD_DYLINKER
++    let dl_size = pad8(12 + DYLINKER_PATH.len() + 1);
++    w.u32(LC_LOAD_DYLINKER);
++    w.u32(dl_size as u32);
++    w.u32(12);
++    w.cstr_padded(DYLINKER_PATH, dl_size - 12);
++    // LC_UUID (deterministic: SHA-256 of the machine code, RFC 4122 v4 bits set)
++    let digest = sha256(image.get(spec.code_offset..text_end).unwrap_or(&[]));
++    let mut uuid = [0u8; 16];
++    uuid.copy_from_slice(&digest[..16]);
++    uuid[6] = (uuid[6] & 0x0f) | 0x40;
++    uuid[8] = (uuid[8] & 0x3f) | 0x80;
++    w.u32(LC_UUID);
++    w.u32(24);
++    w.0.extend_from_slice(&uuid);
++    // LC_BUILD_VERSION
++    w.u32(LC_BUILD_VERSION);
++    w.u32(24);
++    w.u32(PLATFORM_MACOS);
++    w.u32(MACOS_MIN_VERSION);
++    w.u32(MACOS_SDK_VERSION);
++    w.u32(0);
++    // LC_MAIN
++    w.u32(LC_MAIN);
++    w.u32(24);
++    w.u64(spec.entry_off as u64);
++    w.u64(0);
++    // LC_LOAD_DYLIB *
++    for d in spec.dylibs {
++        let sz = dylib_cmd_size(d);
++        w.u32(LC_LOAD_DYLIB);
++        w.u32(sz as u32);
++        w.u32(24);
++        w.u32(2); // timestamp
++        w.u32(0x0001_0000); // current_version
++        w.u32(0x0001_0000); // compatibility_version
++        w.cstr_padded(d, sz - 24);
++    }
++    // LC_CODE_SIGNATURE
++    w.u32(LC_CODE_SIGNATURE);
++    w.u32(16);
++    w.u32(sig_off as u32);
++    w.u32(sig_size as u32);
++
++    if hdr.len() != HEADER_SIZE + sizeofcmds || hdr.len() > spec.code_offset {
++        return Err("Mach-O load command size mismatch");
++    }
++    image
++        .get_mut(..hdr.len())
++        .ok_or("Mach-O header OOB")?
++        .copy_from_slice(&hdr);
++
++    // ---- __DATA + __LINKEDIT ----
++    image.resize(data_off, 0);
++    image.resize(linkedit_off, 0);
++    image.extend_from_slice(&linkedit);
++    if image.len() != sig_off {
++        return Err("Mach-O signature offset mismatch");
++    }
++    let sig = build_code_signature(image, spec.ident, data_off as u64);
++    if sig.len() != sig_size {
++        return Err("Mach-O signature size mismatch");
++    }
++    image.extend_from_slice(&sig);
++    Ok(())
++}
++
++/// Re-signs a Rul-emitted Mach-O executable with a new code-signing identifier (e.g. the
++/// `CFBundleIdentifier` of an `.app` bundle), replacing the embedded ad-hoc signature.
++///
++/// # Errors
++/// Returns a message if `image` is not a 64-bit ARM64 Mach-O with a trailing `LC_CODE_SIGNATURE`.
++pub fn resign_macho_identifier(image: &mut Vec<u8>, ident: &str) -> Result<(), String> {
++    let rd32 = |b: &[u8], o: usize| -> Result<u32, String> {
++        b.get(o..o + 4)
++            .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
++            .ok_or_else(|| "truncated Mach-O".to_owned())
++    };
++    if rd32(image, 0)? != MH_MAGIC_64 || rd32(image, 4)? != CPU_TYPE_ARM64 {
++        return Err("not an arm64 Mach-O executable".to_owned());
++    }
++    let ncmds = rd32(image, 16)? as usize;
++    let mut off = HEADER_SIZE;
++    let mut sig_cmd = None;
++    let mut linkedit_cmd = None;
++    let mut text_filesize = 0u64;
++    for _ in 0..ncmds {
++        let cmd = rd32(image, off)?;
++        let size = rd32(image, off + 4)? as usize;
++        if cmd == LC_SEGMENT_64 {
++            let name = image.get(off + 8..off + 24).unwrap_or(&[]);
++            if name.starts_with(b"__TEXT\0") {
++                text_filesize = u64::from(rd32(image, off + 48)?) | (u64::from(rd32(image, off + 52)?) << 32);
++            } else if name.starts_with(b"__LINKEDIT\0") {
++                linkedit_cmd = Some(off);
++            }
++        } else if cmd == LC_CODE_SIGNATURE {
++            sig_cmd = Some(off);
++        }
++        off += size;
++    }
++    let sig_cmd = sig_cmd.ok_or("missing LC_CODE_SIGNATURE")?;
++    let le = linkedit_cmd.ok_or("missing __LINKEDIT")?;
++    let sig_off = rd32(image, sig_cmd + 8)? as usize;
++    if sig_off > image.len() {
++        return Err("bad signature offset".to_owned());
++    }
++    image.truncate(sig_off);
++    let sig = build_code_signature(image, ident, text_filesize);
++    let le_fileoff = u64::from(rd32(image, le + 40)?) as usize;
++    let le_size = (sig_off - le_fileoff + sig.len()) as u64;
++    image[sig_cmd + 12..sig_cmd + 16].copy_from_slice(&(sig.len() as u32).to_le_bytes());
++    image[le + 32..le + 40].copy_from_slice(&align_page(le_size).to_le_bytes());
++    image[le + 48..le + 56].copy_from_slice(&le_size.to_le_bytes());
++    // Signature covers the header, so rebuild once more now that the header changed.
++    let sig = build_code_signature(image, ident, text_filesize);
++    image.extend_from_slice(&sig);
++    Ok(())
++}
++
++// =========================================================================
++// Ad-hoc code signature (`CS_SuperBlob` + `CS_CodeDirectory` v0x20400, SHA-256)
++// =========================================================================
++
++const CS_PAGE_SHIFT: u8 = 12;
++const CS_PAGE: usize = 1 << CS_PAGE_SHIFT;
++const CD_HEADER_SIZE: usize = 88;
++
++fn code_signature_size(code_limit: usize, ident: &str) -> usize {
++    let n_slots = code_limit.div_ceil(CS_PAGE);
++    let cd = CD_HEADER_SIZE + ident.len() + 1 + n_slots * 32;
++    let total = 20 + cd;
++    (total + 15) & !15
++}
++
++fn build_code_signature(image: &[u8], ident: &str, text_seg_limit: u64) -> Vec<u8> {
++    const CSMAGIC_EMBEDDED_SIGNATURE: u32 = 0xfade_0cc0;
++    const CSMAGIC_CODEDIRECTORY: u32 = 0xfade_0c02;
++    const CS_ADHOC: u32 = 0x0000_0002;
++    const CS_LINKER_SIGNED: u32 = 0x0002_0000;
++    const CS_EXECSEG_MAIN_BINARY: u64 = 0x1;
++
++    let code_limit = image.len();
++    let n_slots = code_limit.div_ceil(CS_PAGE);
++    let ident_off = CD_HEADER_SIZE;
++    let hash_off = ident_off + ident.len() + 1;
++    let cd_len = hash_off + n_slots * 32;
++
++    let mut cd = Vec::with_capacity(cd_len);
++    let be32 = |v: &mut Vec<u8>, x: u32| v.extend_from_slice(&x.to_be_bytes());
++    let be64 = |v: &mut Vec<u8>, x: u64| v.extend_from_slice(&x.to_be_bytes());
++    be32(&mut cd, CSMAGIC_CODEDIRECTORY);
++    be32(&mut cd, cd_len as u32);
++    be32(&mut cd, 0x0002_0400); // version
++    be32(&mut cd, CS_ADHOC | CS_LINKER_SIGNED);
++    be32(&mut cd, hash_off as u32);
++    be32(&mut cd, ident_off as u32);
++    be32(&mut cd, 0); // nSpecialSlots
++    be32(&mut cd, n_slots as u32);
++    be32(&mut cd, code_limit as u32);
++    cd.push(32); // hashSize
++    cd.push(2); // hashType = SHA-256
++    cd.push(0); // platform
++    cd.push(CS_PAGE_SHIFT);
++    be32(&mut cd, 0); // spare2
++    be32(&mut cd, 0); // scatterOffset
++    be32(&mut cd, 0); // teamOffset
++    be32(&mut cd, 0); // spare3
++    be64(&mut cd, 0); // codeLimit64
++    be64(&mut cd, 0); // execSegBase
++    be64(&mut cd, text_seg_limit); // execSegLimit
++    be64(&mut cd, CS_EXECSEG_MAIN_BINARY);
++    debug_assert_eq!(cd.len(), CD_HEADER_SIZE);
++    cd.extend_from_slice(ident.as_bytes());
++    cd.push(0);
++    for chunk in image.chunks(CS_PAGE) {
++        cd.extend_from_slice(&sha256(chunk));
++    }
++
++    let mut sb = Vec::with_capacity(20 + cd.len());
++    be32(&mut sb, CSMAGIC_EMBEDDED_SIGNATURE);
++    be32(&mut sb, (20 + cd.len()) as u32);
++    be32(&mut sb, 1); // count
++    be32(&mut sb, 0); // CSSLOT_CODEDIRECTORY
++    be32(&mut sb, 20);
++    sb.extend_from_slice(&cd);
++    while sb.len() % 16 != 0 {
++        sb.push(0);
++    }
++    sb
++}
++
++// =========================================================================
++// SHA-256 (FIPS 180-4)
++// =========================================================================
++
++/// Computes the SHA-256 digest of `data`.
++#[must_use]
++pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
++    const K: [u32; 64] = [
++        0x428a_2f98, 0x7137_4491, 0xb5c0_fbcf, 0xe9b5_dba5, 0x3956_c25b, 0x59f1_11f1, 0x923f_82a4,
++        0xab1c_5ed5, 0xd807_aa98, 0x1283_5b01, 0x2431_85be, 0x550c_7dc3, 0x72be_5d74, 0x80de_b1fe,
++        0x9bdc_06a7, 0xc19b_f174, 0xe49b_69c1, 0xefbe_4786, 0x0fc1_9dc6, 0x240c_a1cc, 0x2de9_2c6f,
++        0x4a74_84aa, 0x5cb0_a9dc, 0x76f9_88da, 0x983e_5152, 0xa831_c66d, 0xb003_27c8, 0xbf59_7fc7,
++        0xc6e0_0bf3, 0xd5a7_9147, 0x06ca_6351, 0x1429_2967, 0x27b7_0a85, 0x2e1b_2138, 0x4d2c_6dfc,
++        0x5338_0d13, 0x650a_7354, 0x766a_0abb, 0x81c2_c92e, 0x9272_2c85, 0xa2bf_e8a1, 0xa81a_664b,
++        0xc24b_8b70, 0xc76c_51a3, 0xd192_e819, 0xd699_0624, 0xf40e_3585, 0x106a_a070, 0x19a4_c116,
++        0x1e37_6c08, 0x2748_774c, 0x34b0_bcb5, 0x391c_0cb3, 0x4ed8_aa4a, 0x5b9c_ca4f, 0x682e_6ff3,
++        0x748f_82ee, 0x78a5_636f, 0x84c8_7814, 0x8cc7_0208, 0x90be_fffa, 0xa450_6ceb, 0xbef9_a3f7,
++        0xc671_78f2,
++    ];
++    let mut h: [u32; 8] = [
++        0x6a09_e667, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a, 0x510e_527f, 0x9b05_688c, 0x1f83_d9ab,
++        0x5be0_cd19,
++    ];
++    let bit_len = (data.len() as u64).wrapping_mul(8);
++    let mut msg = Vec::with_capacity(data.len() + 72);
++    msg.extend_from_slice(data);
++    msg.push(0x80);
++    while msg.len() % 64 != 56 {
++        msg.push(0);
++    }
++    msg.extend_from_slice(&bit_len.to_be_bytes());
++
++    let mut w = [0u32; 64];
++    for block in msg.chunks_exact(64) {
++        for (i, word) in block.chunks_exact(4).enumerate() {
++            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
++        }
++        for i in 16..64 {
++            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
++            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
++            w[i] = w[i - 16]
++                .wrapping_add(s0)
++                .wrapping_add(w[i - 7])
++                .wrapping_add(s1);
++        }
++        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
++        for i in 0..64 {
++            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
++            let ch = (e & f) ^ (!e & g);
++            let t1 = hh
++                .wrapping_add(s1)
++                .wrapping_add(ch)
++                .wrapping_add(K[i])
++                .wrapping_add(w[i]);
++            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
++            let maj = (a & b) ^ (a & c) ^ (b & c);
++            let t2 = s0.wrapping_add(maj);
++            hh = g;
++            g = f;
++            f = e;
++            e = d.wrapping_add(t1);
++            d = c;
++            c = b;
++            b = a;
++            a = t1.wrapping_add(t2);
++        }
++        for (slot, v) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
++            *slot = slot.wrapping_add(v);
++        }
++    }
++    let mut out = [0u8; 32];
++    for (i, v) in h.iter().enumerate() {
++        out[i * 4..i * 4 + 4].copy_from_slice(&v.to_be_bytes());
++    }
++    out
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn hex(b: &[u8]) -> String {
++        b.iter().map(|x| format!("{x:02x}")).collect()
++    }
++
++    #[test]
++    fn sha256_known_vectors() {
++        assert_eq!(
++            hex(&sha256(b"")),
++            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
++        );
++        assert_eq!(
++            hex(&sha256(b"abc")),
++            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
++        );
++        let long = vec![b'a'; 1000];
++        assert_eq!(
++            hex(&sha256(&long)),
++            "41edece42d63e8d9bf515a9ba6932e1c20cbc9f5a5d134645adb5db1b9737ea3"
++        );
++    }
++
++    #[test]
++    fn install_name_mapping() {
++        assert_eq!(macos_install_name("libsqlite3.so.0"), "/usr/lib/libsqlite3.dylib");
++        assert_eq!(macos_install_name("libc.so.6"), MACHO_LIBSYSTEM);
++        assert_eq!(
++            macos_install_name("AppKit"),
++            "/System/Library/Frameworks/AppKit.framework/AppKit"
++        );
++        assert_eq!(macos_install_name("libobjc.A.dylib"), "/usr/lib/libobjc.A.dylib");
++        assert_eq!(
++            macos_install_name("UserNotifications.framework"),
++            "/System/Library/Frameworks/UserNotifications.framework/UserNotifications"
++        );
++    }
++
++    /// Builds a tiny hand-assembled executable (`puts` via GOT + raw `exit` syscall) and runs it.
++    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
++    #[test]
++    fn handmade_macho_runs() {
++        let dylibs = vec![MACHO_LIBSYSTEM.to_owned()];
++        let imports = vec![(0usize, "puts".to_owned()), (0usize, "exit".to_owned())];
++        let code_off = macho_code_offset(&dylibs);
++        let mut img = vec![0u8; code_off];
++        // Code (entry at code_off):
++        //   stp x29, x30, [sp, #-16]!
++        //   adr x0, msg
++        //   adrp x16, got@PAGE ; add x16, x16, got@PAGEOFF ; ldr x16, [x16]
++        //   blr x16
++        //   mov x0, #7 ; adrp x16 ; add x16 ; ldr x16, [x16, #8] ; blr x16   (libc exit flushes stdio)
++        let words_pre: [u32; 2] = [0xA9BF_7BFD, 0]; // adr patched below
++        let mut code: Vec<u32> = words_pre.to_vec();
++        code.extend_from_slice(&[0, 0, 0xF940_0210, 0xD63F_0200, 0xD280_00E0, 0, 0, 0xF940_0610, 0xD63F_0200]);
++        let msg_word_idx = code.len();
++        let msg = b"hello from rul mach-o\0\0\0";
++        for w in &code {
++            img.extend_from_slice(&w.to_le_bytes());
++        }
++        img.extend_from_slice(msg);
++        let data_off = macho_data_offset(img.len());
++        // adr x0, msg  (pc = code_off + 4)
++        let pc = code_off + 4;
++        let target = code_off + msg_word_idx * 4;
++        let rel = (target - pc) as u32;
++        let adr = 0x1000_0000 | ((rel & 3) << 29) | (((rel >> 2) & 0x7FFFF) << 5);
++        img[pc..pc + 4].copy_from_slice(&adr.to_le_bytes());
++        // adrp/add x16 -> GOT
++        let pc2 = (code_off + 8) as u64 + MACHO_BASE_VADDR;
++        let got = data_off as u64 + MACHO_BASE_VADDR;
++        let pages = ((got >> 12) as i64 - (pc2 >> 12) as i64) as u32;
++        let adrp = 0x9000_0010 | ((pages & 3) << 29) | (((pages >> 2) & 0x7FFFF) << 5);
++        let add = 0x9100_0210 | (((got & 0xFFF) as u32) << 10);
++        img[code_off + 8..code_off + 12].copy_from_slice(&adrp.to_le_bytes());
++        img[code_off + 12..code_off + 16].copy_from_slice(&add.to_le_bytes());
++        let pc3 = (code_off + 28) as u64 + MACHO_BASE_VADDR;
++        let pages3 = ((got >> 12) as i64 - (pc3 >> 12) as i64) as u32;
++        let adrp3 = 0x9000_0010 | ((pages3 & 3) << 29) | (((pages3 >> 2) & 0x7FFFF) << 5);
++        img[code_off + 28..code_off + 32].copy_from_slice(&adrp3.to_le_bytes());
++        img[code_off + 32..code_off + 36].copy_from_slice(&add.to_le_bytes());
++
++        finalize_macho_executable(
++            &mut img,
++            &MachoExecSpec {
++                code_offset: code_off,
++                entry_off: code_off,
++                dylibs: &dylibs,
++                imports: &imports,
++                ident: "rul-handmade",
++            },
++        )
++        .unwrap();
++        let dir = std::env::temp_dir().join(format!("rul_macho_{}", std::process::id()));
++        std::fs::create_dir_all(&dir).unwrap();
++        let exe = dir.join("hello");
++        std::fs::write(&exe, &img).unwrap();
++        use std::os::unix::fs::PermissionsExt;
++        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
++        let out = std::process::Command::new(&exe).output().unwrap();
++        assert_eq!(String::from_utf8_lossy(&out.stdout), "hello from rul mach-o\n");
++        assert_eq!(out.status.code(), Some(7));
++    }
++}
+diff --git a/src/mcp.rs b/src/mcp.rs
+index 86aa747..1f9db04 100644
+--- a/src/mcp.rs
++++ b/src/mcp.rs
+@@ -361,6 +361,7 @@ fn dispatch_tool_call(tool_name: &str, raw_json: &str) -> Result<String, String>
+                 });
+             let target = match extract_json_string_field(args_slice, "target") {
+                 Some(raw) => AotTarget::parse(&raw)?,
++                None if shared => AotTarget::host_elf(),
+                 None => AotTarget::host(),
+             };
+             tool_compile_standalone(
+diff --git a/src/transpiler.rs b/src/transpiler.rs
+index ca5349b..af890af 100644
+--- a/src/transpiler.rs
++++ b/src/transpiler.rs
+@@ -4491,10 +4491,14 @@ fn parse_ffi_line(
+         next_idx
+     };
+ 
+-    if ffi_imports
+-        .iter()
+-        .any(|existing| existing.lib_idx == lib_idx && existing.sym == sym)
+-    {
++    // Re-importing a symbol is allowed only under a different C signature (`objc_msgSend`).
++    if ffi_imports.iter().any(|existing| {
++        existing.lib_idx == lib_idx
++            && existing.sym == sym
++            && existing.arity == arity
++            && existing.params == params
++            && existing.ret == ret
++    }) {
+         return Err(RlsError::LineParse {
+             line: line_no,
+             message: format!(
+diff --git a/src/v07_fs_clock_args_tests.rs b/src/v07_fs_clock_args_tests.rs
+index c213862..10e9733 100644
+--- a/src/v07_fs_clock_args_tests.rs
++++ b/src/v07_fs_clock_args_tests.rs
+@@ -1913,8 +1913,8 @@ fn test_v07_sys_write_linear_aot_codegen_scaling() -> Result<(), String> {
+     assert!(!prog_16k.needs_vfd_table());
+ 
+     let (elf_4k, report_4k) =
+-        compile_to_elf64_bytes(&prog_4k).map_err(|e| format!("compile 4k SysWrite failed: {e}"))?;
+-    let (elf_16k, report_16k) = compile_to_elf64_bytes(&prog_16k)
++        crate::aot::compile_to_elf64_bytes_for_target(&prog_4k, crate::aot::AotTarget::host_elf()).map_err(|e| format!("compile 4k SysWrite failed: {e}"))?;
++    let (elf_16k, report_16k) = crate::aot::compile_to_elf64_bytes_for_target(&prog_16k, crate::aot::AotTarget::host_elf())
+         .map_err(|e| format!("compile 16k SysWrite failed: {e}"))?;
+ 
+     assert!(elf_4k.starts_with(b"\x7fELF"));
+diff --git a/src/v09_ffi_format_tests.rs b/src/v09_ffi_format_tests.rs
+index cdac5d2..68d3577 100644
+--- a/src/v09_ffi_format_tests.rs
++++ b/src/v09_ffi_format_tests.rs
+@@ -512,7 +512,7 @@ output $main
+     // Milestone 5b: AOT compiles to dynamic ELF64, and Tier 0 fails closed on the
+     // empty region's out-of-bounds FfiBuf slice before entering any foreign C symbol.
+     let (elf_ok, _report) =
+-        compile_to_elf64_bytes(&p_ok).map_err(|e| format!("AOT compile p_ok: {e}"))?;
++        crate::aot::compile_to_elf64_bytes_for_target(&p_ok, crate::aot::AotTarget::host_elf()).map_err(|e| format!("AOT compile p_ok: {e}"))?;
+     assert!(elf_ok.len() > 120);
+     assert!(matches!(
+         execute_tier0_interpreter(&p_ok, &[]),
+diff --git a/src/v10_conformance_tests.rs b/src/v10_conformance_tests.rs
+index 2a8593d..20ee8dc 100644
+--- a/src/v10_conformance_tests.rs
++++ b/src/v10_conformance_tests.rs
+@@ -250,7 +250,7 @@ fn verify_elf64_structural(
+             }
+             let congruence_mask = match target {
+                 AotTarget::X86_64Linux => 4095u64,
+-                AotTarget::AArch64Linux => {
++                AotTarget::AArch64Linux | AotTarget::AArch64Macos => {
+                     if p1_align != 0x1_0000 {
+                         return Err(format!(
+                             "{tag}/{target}: static AArch64 PT_LOAD#1 must have p_align=0x10000 (64 KiB), got {p1_align:#x}"
+@@ -275,7 +275,7 @@ fn verify_elf64_structural(
+     // x86_64: 6 Phdrs (7 with const_data); AArch64: 7 Phdrs (8 with const_data) due to 64 KiB RX split.
+     let (min_phnum, max_phnum, min_loads) = match target {
+         AotTarget::X86_64Linux => (6usize, 7usize, 2usize),
+-        AotTarget::AArch64Linux => (7usize, 8usize, 3usize),
++        AotTarget::AArch64Linux | AotTarget::AArch64Macos => (7usize, 8usize, 3usize),
+     };
+     if e_phnum < min_phnum || e_phnum > max_phnum {
+         return Err(format!(
+@@ -373,7 +373,7 @@ fn verify_elf64_structural(
+ 
+     let expected_interp: &[u8] = match target {
+         AotTarget::X86_64Linux => b"/lib64/ld-linux-x86-64.so.2\0",
+-        AotTarget::AArch64Linux => b"/lib/ld-linux-aarch64.so.1\0",
++        AotTarget::AArch64Linux | AotTarget::AArch64Macos => b"/lib/ld-linux-aarch64.so.1\0",
+     };
+     let (ioff, ilen) = interp_slice.ok_or_else(|| format!("{tag}/{target}: missing PT_INTERP"))?;
+     if elf.get(ioff..ioff.saturating_add(ilen)) != Some(expected_interp) {
+@@ -450,7 +450,7 @@ fn verify_elf64_structural(
+     }
+     let expected_reloc_type: u64 = match target {
+         AotTarget::X86_64Linux => 6,     // R_X86_64_GLOB_DAT
+-        AotTarget::AArch64Linux => 1025, // R_AARCH64_GLOB_DAT
++        AotTarget::AArch64Linux | AotTarget::AArch64Macos => 1025, // R_AARCH64_GLOB_DAT
+     };
+     let mut rcur = rela_off;
+     while rcur < rela_off.saturating_add(relasz) {
+diff --git a/src/v11_worker_ffi_pthread_tests.rs b/src/v11_worker_ffi_pthread_tests.rs
+index 0a3a57d..e33bb02 100644
+--- a/src/v11_worker_ffi_pthread_tests.rs
++++ b/src/v11_worker_ffi_pthread_tests.rs
+@@ -1337,7 +1337,7 @@ fn test_v11_worker_ffi_pthread_tls_sqlite_sha256_and_so_traps() -> Result<(), St
+     let host_target = AotTarget::host();
+     let (host_machine, host_reloc, host_exec_base) = match host_target {
+         AotTarget::X86_64Linux => (62u16, 6u64, 0x0040_0000u64),
+-        AotTarget::AArch64Linux => (183u16, 1025u64, 0x0040_0000u64),
++        AotTarget::AArch64Linux | AotTarget::AArch64Macos => (183u16, 1025u64, 0x0040_0000u64),
+     };
+ 
+     // 1. Pure non-FFI ET_EXEC with TaskSpawn preserves 100% static zero-libc SYS_clone (0 PT_INTERP, 0 PT_DYNAMIC).
+diff --git a/src/v12_macos_tests.rs b/src/v12_macos_tests.rs
+new file mode 100644
+index 0000000..e40f5ed
+--- /dev/null
++++ b/src/v12_macos_tests.rs
+@@ -0,0 +1,298 @@
++//! `AArch64Macos` (`Mach-O`) backend tests.
++//!
++//! * Container tests (any host): the emitted image is a well-formed, signed arm64 `MH_EXECUTE`.
++//! * Execution tests (Apple Silicon macOS hosts only): reference programs compiled to Mach-O run
++//!   natively and match the `RUL50` expectations — stdin/stdout regions, CLI args, `SysStat`,
++//!   `SysOpenAt`/`SysRead`, `SysClockGettime`, `RegionGrow`, columnar arenas, and `CAP_FFI` into
++//!   libSystem, libsqlite3 and the Objective-C runtime.
++
++use std::path::{Path, PathBuf};
++
++use crate::aot::{compile_to_elf64_bytes_for_target, AotTarget};
++use crate::bytecode::RulProgram;
++use crate::transpiler::assemble_rls;
++
++fn repo_path(rel: &str) -> PathBuf {
++    Path::new(env!("CARGO_MANIFEST_DIR")).join(rel)
++}
++
++fn load(rel: &str) -> RulProgram {
++    let src = std::fs::read_to_string(repo_path(rel)).expect("read .rls");
++    assemble_rls(&src).expect("assemble .rls")
++}
++
++fn macho(prog: &RulProgram) -> Vec<u8> {
++    let (bytes, report) =
++        compile_to_elf64_bytes_for_target(prog, AotTarget::AArch64Macos).expect("compile macOS");
++    assert_eq!(report.target, AotTarget::AArch64Macos);
++    assert_eq!(report.elf_bytes, bytes.len());
++    bytes
++}
++
++fn u32_at(b: &[u8], o: usize) -> u32 {
++    u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
++}
++
++/// Returns `(cmd, offset)` for every load command.
++fn load_commands(b: &[u8]) -> Vec<(u32, usize)> {
++    let n = u32_at(b, 16) as usize;
++    let mut off = 32;
++    let mut out = Vec::new();
++    for _ in 0..n {
++        out.push((u32_at(b, off), off));
++        off += u32_at(b, off + 4) as usize;
++    }
++    out
++}
++
++#[test]
++fn test_v12_macho_container_structure() {
++    let img = macho(&load("bench/rul50/ref/RUL50-49.rls"));
++    assert_eq!(u32_at(&img, 0), 0xfeed_facf, "MH_MAGIC_64");
++    assert_eq!(u32_at(&img, 4), 0x0100_000c, "CPU_TYPE_ARM64");
++    assert_eq!(u32_at(&img, 12), 2, "MH_EXECUTE");
++    let cmds = load_commands(&img);
++    let has = |c: u32| cmds.iter().any(|&(k, _)| k == c);
++    assert!(has(0x8000_0028), "LC_MAIN");
++    assert!(has(0x8000_0022), "LC_DYLD_INFO_ONLY");
++    assert!(has(0xe), "LC_LOAD_DYLINKER");
++    let dylibs = cmds.iter().filter(|&&(k, _)| k == 0xc).count();
++    assert_eq!(dylibs, 2, "libSystem + libsqlite3");
++    // The code signature is the last thing in the file and starts with CSMAGIC_EMBEDDED_SIGNATURE.
++    let &(_, sig_cmd) = cmds.iter().find(|&&(k, _)| k == 0x1d).expect("LC_CODE_SIGNATURE");
++    let sig_off = u32_at(&img, sig_cmd + 8) as usize;
++    let sig_len = u32_at(&img, sig_cmd + 12) as usize;
++    assert_eq!(sig_off + sig_len, img.len());
++    assert_eq!(&img[sig_off..sig_off + 4], &[0xfa, 0xde, 0x0c, 0xc0]);
++}
++
++#[test]
++fn test_v12_macho_rejects_unported_kernel_features() {
++    for rel in ["bench/rul50/ref/RUL50-38.rls", "bench/rul50/ref/RUL50-44.rls"] {
++        let err = compile_to_elf64_bytes_for_target(&load(rel), AotTarget::AArch64Macos)
++            .expect_err("must reject");
++        assert!(err.to_string().contains("aarch64-macos"), "{rel}: {err}");
++    }
++}
++
++#[test]
++fn test_v12_target_parse_and_host() {
++    assert_eq!(AotTarget::parse("aarch64-macos"), Ok(AotTarget::AArch64Macos));
++    assert_eq!(AotTarget::parse("macos"), Ok(AotTarget::AArch64Macos));
++    assert_eq!(AotTarget::parse("aarch64"), Ok(AotTarget::AArch64Linux));
++    assert!(AotTarget::AArch64Macos.is_macho());
++    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
++    assert_eq!(AotTarget::host(), AotTarget::AArch64Macos);
++}
++
++#[test]
++fn test_v12_duplicate_ffi_symbol_needs_distinct_signature() {
++    let ok = "cap FFI\n\
++        ffi 0 lib=\"libobjc.A.dylib\" sym=\"objc_msgSend\" params=i64,i64 ret=i64\n\
++        ffi 1 lib=\"libobjc.A.dylib\" sym=\"objc_msgSend\" params=i64,i64,f64 ret=i64\n\
++        node $z = ConstI64 i64x1 const_i64=0\n\
++        output $z\n";
++    let prog = assemble_rls(ok).expect("distinct signatures are allowed");
++    let rt = RulProgram::from_rl_bytes(&prog.to_rl_bytes()).expect("RLFF round-trip");
++    assert_eq!(rt.ffi_meta, prog.ffi_meta);
++    let dup = ok.replace("i64,i64,f64", "i64,i64");
++    assert!(assemble_rls(&dup).is_err(), "exact duplicates stay invalid");
++}
++
++#[test]
++fn test_v12_cocoa_counter_example_verifies_and_compiles() {
++    let prog = load("examples/macos/counter/counter.rls");
++    let img = macho(&prog);
++    let cmds = load_commands(&img);
++    let names: Vec<String> = cmds
++        .iter()
++        .filter(|&&(k, _)| k == 0xc)
++        .map(|&(_, off)| {
++            let name_off = off + u32_at(&img, off + 8) as usize;
++            let end = img[name_off..].iter().position(|&b| b == 0).unwrap_or(0);
++            String::from_utf8_lossy(&img[name_off..name_off + end]).into_owned()
++        })
++        .collect();
++    assert!(names.iter().any(|n| n.ends_with("libobjc.A.dylib")), "{names:?}");
++    assert!(names.iter().any(|n| n.ends_with("AppKit.framework/AppKit")), "{names:?}");
++}
++
++// =========================================================================
++// Native execution (Apple Silicon macOS only)
++// =========================================================================
++
++#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
++#[test]
++fn test_v12_rulcb_callback_rejected_on_linux() {
++    let prog = load("examples/macos/callback/dispatch_callback.rls");
++    assert!(compile_to_elf64_bytes_for_target(&prog, AotTarget::AArch64Macos).is_ok());
++    let err = compile_to_elf64_bytes_for_target(&prog, AotTarget::AArch64Linux)
++        .expect_err("rulcb is macOS-only");
++    assert!(format!("{err}").contains("rulcb"), "{err}");
++}
++
++mod native {
++    use super::*;
++    use std::io::Write as _;
++    use std::process::{Command, Stdio};
++    use std::sync::atomic::{AtomicU64, Ordering};
++
++    static SEQ: AtomicU64 = AtomicU64::new(0);
++
++    fn tmp_dir() -> PathBuf {
++        let n = SEQ.fetch_add(1, Ordering::Relaxed);
++        let d = std::env::temp_dir().join(format!("rul_v12_{}_{n}", std::process::id()));
++        std::fs::create_dir_all(&d).expect("mkdir");
++        d
++    }
++
++    fn write_exe(prog: &RulProgram) -> PathBuf {
++        use std::os::unix::fs::PermissionsExt;
++        let exe = tmp_dir().join("prog");
++        std::fs::write(&exe, macho(prog)).expect("write exe");
++        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).expect("chmod");
++        exe
++    }
++
++    fn run(exe: &Path, args: &[&str], stdin: &[u8]) -> (Vec<u8>, Option<i32>) {
++        let mut child = Command::new(exe)
++            .args(args)
++            .stdin(Stdio::piped())
++            .stdout(Stdio::piped())
++            .stderr(Stdio::piped())
++            .spawn()
++            .expect("spawn");
++        child.stdin.take().expect("stdin").write_all(stdin).expect("stdin write");
++        let out = child.wait_with_output().expect("wait");
++        (out.stdout, out.status.code())
++    }
++
++    fn run_i64(rel: &str, stdin: &[u8]) -> i64 {
++        let exe = write_exe(&load(rel));
++        let (out, code) = run(&exe, &[], stdin);
++        assert_eq!(code, Some(0), "{rel}");
++        i64::from_le_bytes(out[..8].try_into().expect("8 bytes"))
++    }
++
++    #[test]
++    fn test_v12_native_structured_and_region_programs() {
++        let exe = write_exe(&load("bench/rul50/ref/RUL50-13.rls"));
++        assert_eq!(run(&exe, &[], b"hello rul\n").0, b"HELLO RUL\n");
++        assert_eq!(run_i64("bench/rul50/ref/RUL50-26.rls", &[1, 2, 3, 4, 5]), 15);
++        assert_eq!(run_i64("bench/rul50/ref/RUL50-26.rls", &[100, 200]), 300);
++    }
++
++    #[test]
++    fn test_v12_native_os_syscalls() {
++        // argv
++        let exe = write_exe(&load("bench/rul50/ref/RUL50-32.rls"));
++        assert_eq!(run(&exe, &["rul-v12"], b"").0, b"rul-v12\n");
++        // stat + open/read through the Linux->XNU shim (`struct stat64`, flags, AT_FDCWD)
++        let dir = tmp_dir();
++        let f = dir.join("data.txt");
++        std::fs::write(&f, vec![b'x'; 1234]).expect("write");
++        let fs_arg = f.to_str().expect("utf8");
++        let exe = write_exe(&load("bench/rul50/ref/RUL50-34.rls"));
++        assert_eq!(run(&exe, &[fs_arg], b"").0, b"1234\n");
++        std::fs::write(&f, b"alpha\nbeta\n").expect("write");
++        let exe = write_exe(&load("bench/rul50/ref/RUL50-35.rls"));
++        assert_eq!(run(&exe, &[fs_arg], b"").0, b"alpha\nbeta\n");
++        // clock_gettime via libSystem from inside the shim
++        let exe = write_exe(&load("bench/rul50/ref/RUL50-37.rls"));
++        assert_eq!(run(&exe, &[], b"").0, b"ok\n");
++    }
++
++    #[test]
++    fn test_v12_native_columnar_arena_program() {
++        let prog = load("bench/rul50/ref/RUL50-03.rls");
++        let exe = write_exe(&prog);
++        let data = exe.with_file_name("arena.bin");
++        let cols: Vec<Vec<f64>> = prog
++            .arenas
++            .iter()
++            .enumerate()
++            .map(|(k, a)| (0..a.element_count).map(|i| f64::from(i) + 0.5 * k as f64).collect())
++            .collect();
++        let refs: Vec<&[f64]> = cols.iter().map(Vec::as_slice).collect();
++        crate::aot::write_arena_data_file(&data, &refs).expect("arena file");
++        let crate::engine::RuntimeValue::Scalar(expected) =
++            crate::engine::execute_tier0_interpreter(&prog, &refs).expect("tier0").output
++        else {
++            panic!("expected scalar output");
++        };
++        let (out, code) = run(&exe, &[data.to_str().expect("utf8")], b"");
++        assert_eq!(code, Some(0));
++        let got = f64::from_le_bytes(out[..8].try_into().expect("8 bytes"));
++        assert_eq!(got.to_bits(), expected.to_bits());
++    }
++
++    #[test]
++    fn test_v12_native_ffi_libsystem_and_sqlite() {
++        assert_eq!(run_i64("bench/rul50/ref/RUL50-45.rls", b"rul-ffi-v09\0"), 11);
++        assert_eq!(run_i64("bench/rul50/ref/RUL50-46.rls", b"rul09rul09"), 1);
++        let exe = write_exe(&load("bench/rul50/ref/RUL50-47.rls"));
++        let (out, _) = run(&exe, &[], &[5, 12]);
++        assert_eq!(f64::from_le_bytes(out[..8].try_into().expect("8")), 13.0);
++        assert_eq!(run_i64("bench/rul50/ref/RUL50-49.rls", &[10, 20]), 205);
++        assert_eq!(run_i64("bench/rul50/ref/RUL50-50.rls", &[100, 150, 200]), 450);
++    }
++
++    #[test]
++    fn test_v12_native_objc_runtime_ffi() {
++        // objc_getClass("NSObject") through libobjc with AppKit linked must be non-NULL.
++        let src = "cap FFI\n\
++            proof 1 rule=loop_bound target=0 lo=0 hi=64 witness=0\n\
++            proof 2 rule=region_decl target=0 lo=16 hi=16 witness=u8:plain\n\
++            data seg 0 hex \"4e534f626a65637400\"\n\
++            ffi 0 lib=\"libobjc.A.dylib\" sym=\"objc_getClass\" params=ptr_nul ret=i64\n\
++            ffi 1 lib=\"AppKit\" sym=\"NSApplicationLoad\" params=none ret=i64\n\
++            node $z = ConstI64 i64x1 const_i64=0\n\
++            node $one = ConstI64 i64x1 const_i64=1\n\
++            node $len = ConstDataLen i64x1 a=0 b=0\n\
++            node $s0 = LocalSet i64x1 a=0 b=$z\n\
++            node $b0 = Block i64x1 a=0 b=0\n\
++            node $l0 = Loop i64x1 proof=1 a=0 b=0\n\
++            node $i = LocalGet i64x1 a=0 b=0\n\
++            node $lt = CmpLt maskx1 a=$i b=$len\n\
++            node $dn = MaskNot maskx1 a=$lt b=0\n\
++            node $ex = BrIf i64x1 a=$dn b=1\n\
++            node $c = ConstDataLoad u8x1 a=0 b=$i\n\
++            node $st = RegionStore u8x1 a=0 b=$i c=$c\n\
++            node $i2 = Add i64x1 a=$i b=$one\n\
++            node $si = LocalSet i64x1 a=0 b=$i2\n\
++            node $br = Br i64x1 a=0 b=0\n\
++            node $e0 = End i64x1 a=0 b=0\n\
++            node $e1 = End i64x1 a=0 b=0\n\
++            node $ls = RegionLease u8x1 a=0 b=0\n\
++            node $p = FfiBuf i64x1 a=0 b=ptr_nul c=$z d=$len\n\
++            node $cls = FfiCall i64x1 a=0 b=$p c=none d=none\n\
++            node $el = RegionEndLease u8x1 a=0 b=0\n\
++            node $nz = CmpEq maskx1 a=$cls b=$z\n\
++            node $ok = MaskNot maskx1 a=$nz b=0\n\
++            node $r = Cast i64x1 a=$ok b=0\n\
++            output $r\n";
++        let exe = write_exe(&assemble_rls(src).expect("assemble"));
++        let (out, code) = run(&exe, &[], b"");
++        assert_eq!(code, Some(0));
++        assert_eq!(i64::from_le_bytes(out[..8].try_into().expect("8")), 1);
++    }
++
++    #[test]
++    fn test_v12_native_rulcb_callback_from_libdispatch() {
++        // dispatch_sync_f calls the Rul Func through its C-ABI thunk twice: (0*10+4)*10+2.
++        assert_eq!(run_i64("examples/macos/callback/dispatch_callback.rls", b""), 42);
++    }
++
++    #[test]
++    fn test_v12_resign_identifier_keeps_valid_signature() {
++        let mut img = macho(&load("bench/rul50/ref/RUL50-45.rls"));
++        crate::macho::resign_macho_identifier(&mut img, "org.rul-lang.test").expect("resign");
++        use std::os::unix::fs::PermissionsExt;
++        let exe = tmp_dir().join("resigned");
++        std::fs::write(&exe, &img).expect("write");
++        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).expect("chmod");
++        let (out, code) = run(&exe, &[], b"hello\0");
++        assert_eq!(code, Some(0));
++        assert_eq!(i64::from_le_bytes(out[..8].try_into().expect("8")), 5);
++    }
++}
+diff --git a/tests/cli_aarch64_v10.rs b/tests/cli_aarch64_v10.rs
+index 4e46543..c1276e7 100644
+--- a/tests/cli_aarch64_v10.rs
++++ b/tests/cli_aarch64_v10.rs
+@@ -108,7 +108,12 @@ output $s
+     } else {
+         62u16
+     };
+-    assert_eq!(read_e_machine(&expected_exe)?, expected_host_machine);
++    if cfg!(target_os = "macos") {
++        let bytes = std::fs::read(&expected_exe).map_err(|e| e.to_string())?;
++        assert_eq!(bytes.get(0..4), Some(&[0xCF, 0xFA, 0xED, 0xFE][..]), "host default on macOS is Mach-O");
++    } else {
++        assert_eq!(read_e_machine(&expected_exe)?, expected_host_machine);
++    }
+ 
+     // 5. Unknown target rejected with clear diagnostic.
+     let out_bad = Command::new(bin)
